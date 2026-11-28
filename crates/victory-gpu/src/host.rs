@@ -9645,6 +9645,10 @@ impl Host {
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
+            tracing::warn!(frame, dimension = ?desc.Dimension, samples = desc.SampleDesc.Count, "present requires a resolved 2D base plane");
+            return None;
+        }
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
@@ -9730,8 +9734,12 @@ impl Host {
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            let back = match p.swap_chain.GetBuffer::<ID3D12Resource>(index) {
+                Ok(back) => back,
+                Err(error) => {
+                    tracing::warn!(frame, index, %error, "could not get the swap chain back buffer");
+                    return None;
+                }
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -9827,7 +9835,20 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 list.ResourceBarrier(&pre);
-                list.CopyResource(&back, texture);
+                // The display uses only mip 0, slice 0. CopyResource also
+                // requires the source's full mip/array layout to match the
+                // single-subresource swap chain buffer.
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -9947,6 +9968,7 @@ impl Host {
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
+                Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
@@ -10523,13 +10545,29 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
+        let mut frame = RECT::default();
+        AdjustWindowRect(&mut frame, WS_OVERLAPPEDWINDOW, false)?;
+        let (border_w, border_h) = (frame.right - frame.left, frame.bottom - frame.top);
+        let mut area = RECT::default();
+        let known = windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            SPI_GETWORKAREA.0,
+            0,
+            (&raw mut area).cast(),
+            0,
+        );
+        let bounds = if known != 0 {
+            (
+                (area.right - area.left - border_w).max(1),
+                (area.bottom - area.top - border_h).max(1),
+            )
+        } else {
+            (i32::MAX, i32::MAX)
         };
-        AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (client_w, client_h) = victory_core::display::fit_window(
+            (width as i32, height as i32),
+            bounds,
+            victory_core::display::window_limit(),
+        );
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
@@ -10537,8 +10575,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            client_w + border_w,
+            client_h + border_h,
             None,
             None,
             Some(instance.into()),

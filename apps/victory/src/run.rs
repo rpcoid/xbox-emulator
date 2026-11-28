@@ -58,6 +58,14 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    if fsr.is_some()
+        && let Some((w, h)) = victory_loader::resolution::asked_output()
+    {
+        anyhow::ensure!(
+            (w, h) == (3840, 2160),
+            "FSR 4K requires a 3840x2160 game output; remove VICTORY_OUTPUT={w}x{h} and use VICTORY_WINDOW_MAX={w}x{h} to shrink the PC window"
+        );
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

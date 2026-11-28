@@ -158,7 +158,7 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let limit = window_limit();
+    let limit = victory_core::display::window_limit();
     let fitted = fit_with_limit(&area, width, height, limit);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
@@ -170,59 +170,16 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     (left, top, w, h)
 }
 
-fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
-    let (width, height) = value.trim().split_once(['x', 'X'])?;
-    let (width, height) = (width.trim().parse().ok()?, height.trim().parse().ok()?);
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn window_limit() -> Option<(i32, i32)> {
-    static LIMIT: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let value = std::env::var_os("VICTORY_WINDOW_MAX")?;
-        let parsed = value.to_str().and_then(parse_window_limit);
-        if parsed.is_none() {
-            tracing::warn!(
-                ?value,
-                "ignoring invalid VICTORY_WINDOW_MAX; expected positive WIDTHxHEIGHT"
-            );
-        }
-        parsed
-    })
-}
-
 fn fit_with_limit(
     area: &RECT,
     width: i32,
     height: i32,
     limit: Option<(i32, i32)>,
 ) -> (i32, i32) {
-    let Some((max_width, max_height)) = limit else {
-        return fit_into(area, width, height);
-    };
-    let bounded = RECT {
-        left: 0,
-        top: 0,
-        right: (area.right - area.left).min(max_width),
-        bottom: (area.bottom - area.top).min(max_height),
-    };
-    fit_into(&bounded, width, height)
-}
-
-/// `width` x `height` scaled down to fit `area`, or unchanged if it fits
-/// (or is `CW_USEDEFAULT`).
-fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
-    let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-    if width <= 0 || height <= 0 || aw <= 0 || ah <= 0 || (width <= aw && height <= ah) {
-        return (width, height);
-    }
-    let scale = f64::min(
-        f64::from(aw) / f64::from(width),
-        f64::from(ah) / f64::from(height),
-    );
-    (
-        (f64::from(width) * scale) as i32,
-        (f64::from(height) * scale) as i32,
+    victory_core::display::fit_window(
+        (width, height),
+        (area.right - area.left, area.bottom - area.top),
+        limit,
     )
 }
 
@@ -466,10 +423,10 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        assert_eq!(fit_into(&area, 3840, 2160), (1848, 1040));
-        assert_eq!(fit_into(&area, 1280, 720), (1280, 720));
+        assert_eq!(fit_with_limit(&area, 3840, 2160, None), (1848, 1040));
+        assert_eq!(fit_with_limit(&area, 1280, 720, None), (1280, 720));
         assert_eq!(
-            fit_into(&area, wm::CW_USEDEFAULT, 0),
+            fit_with_limit(&area, wm::CW_USEDEFAULT, 0, None),
             (wm::CW_USEDEFAULT, 0)
         );
     }
@@ -515,6 +472,7 @@ mod tests {
 
     #[test]
     fn window_limit_requires_two_positive_dimensions() {
+        use victory_core::display::parse_window_limit;
         assert_eq!(parse_window_limit("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse_window_limit(" 1920 X 1080 "), Some((1920, 1080)));
         for bad in [

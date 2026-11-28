@@ -299,9 +299,21 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        let needs_pool_patch = (w, h) != (3840, 2160);
+        // A smaller back buffer leaves more room in the pool. Applying
+        // only the size patch would leave the title's pool assertion armed.
+        let incompatible = output_mismatch(needs_pool_patch, |site| {
+            // SAFETY: the caller's promise; no bytes are changed here.
+            unsafe { matches(base, size, site) }
+        });
+        if let Some(site) = incompatible {
+            tracing::warn!(width = w, height = h, site = site.what, "game output override not applied; use VICTORY_WINDOW_MAX for window-only scaling");
+            println!("resolution: {w}x{h} not applied; incompatible {}. Use VICTORY_WINDOW_MAX={w}x{h} to shrink the PC window.", site.what);
+        } else {
+            if needs_pool_patch {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -313,9 +325,17 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    let mut pool_ready = true;
     for (site, code, value) in asked {
+        if site.at == OUTPUT.at && !pool_ready {
+            println!("resolution: {value} not applied because the back buffer pool patch failed");
+            continue;
+        }
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
+        if site.at == POOL_CHECK.at {
+            pool_ready = done == Patched::Done;
+        }
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
@@ -326,9 +346,33 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn output_mismatch(
+    needs_pool_patch: bool,
+    mut check: impl FnMut(&Site) -> Patched,
+) -> Option<&'static Site> {
+    if check(&OUTPUT) != Patched::Done {
+        Some(&OUTPUT)
+    } else if needs_pool_patch && check(&POOL_CHECK) != Patched::Done {
+        Some(&POOL_CHECK)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smaller_output_requires_the_back_buffer_pool_guard_to_match() {
+        let check = |site: &Site| {
+            if site.at == POOL_CHECK.at { Patched::Differs } else { Patched::Done }
+        };
+        assert_eq!(output_mismatch(true, check).map(|site| site.at), Some(POOL_CHECK.at));
+        assert!(output_mismatch(false, check).is_none(), "4K keeps the original pool guard");
+        assert!(output_mismatch(true, |_| Patched::Done).is_none());
+    }
 
     #[test]
     fn switches_parse() {

@@ -981,83 +981,38 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if behind::on() && !this.is_null() {
-        const COPY_SOURCE: u32 = 0x800;
-        let base_res = if planes > 0
+    {
+        let base = if planes > 0
             // SAFETY: the title passes `planes` plane descriptions.
             && let Some(plane) = unsafe { plane_parameters.as_ref() }
             && plane.count > 0
             && !plane.resources.is_null()
         {
             // SAFETY: the plane lists `count` resources.
-            Some(unsafe { *plane.resources })
+            unsafe { *plane.resources }
         } else {
-            None
+            std::ptr::null()
         };
-        let take_copy = |resource: This| {
-            crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
-                crate::resource::host_transition(resource, state);
-                // (Lists not translated yet leave it in no state yet: the
-                // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
-                (resource as usize, copy, state)
-            })
-        };
-        let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
-        let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(
-            this,
-            texture.map(|(_, copy, state)| (copy, state)),
-            overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource },
-        );
-        called.end();
-        #[cfg(feature = "diagnostics")]
-        frame_ends();
-        return S_OK;
-    }
-    #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let overlay = (planes > 1 && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| over_res != resource)
-            .and_then(|over_res| {
-                crate::resource::host_resource(over_res).map(|over_tex| {
-                    let over_state = crate::resource::host_transition(over_res, COPY_SOURCE)
-                        .map_or(COPY_SOURCE, |(_, before)| before);
-                    (over_res, over_tex, over_state)
-                })
-            });
-        show_planes(
-            texture,
-            state,
-            overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
-        );
-        crate::resource::host_transition(resource, state);
-        if let Some((over_res, _, over_state)) = overlay {
-            crate::resource::host_transition(over_res, over_state);
+        let texture = crate::resource::host_copy(base);
+        if planes > 0 && texture.is_none() {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let missed = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if missed.is_power_of_two() {
+                tracing::warn!(frame, planes, resource = ?base, missed, "present skipped: no host texture for the base plane");
+            }
         }
-        let _ = host;
+        let overlay = (texture.is_some() && planes > 1 && planes_seen(planes, plane_parameters))
+            .then(|| overlay_resource(plane_parameters))
+            .flatten()
+            .filter(|&over| over != base)
+            .and_then(crate::resource::host_copy);
+        let shown = Shown { frame, resource: base as usize };
+        if behind::on() && !this.is_null() {
+            // Even without a texture, the present orders work on the lane.
+            behind::present(this, texture, overlay, shown);
+        } else if let Some(texture) = texture.as_deref() {
+            show_planes(texture, overlay.as_deref(), shown);
+        }
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -1102,15 +1057,20 @@ struct Shown {
 /// Shows `texture` (with optional `overlay` plane blended over it) in our window.
 #[cfg(windows)]
 fn show_planes(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    state: u32,
-    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    texture: &crate::resource::HostTexture,
+    overlay: Option<&crate::resource::HostTexture>,
     what: Shown,
 ) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    // Submitted lists publish their final state when the host prepares
+    // their barriers. The present goes after them on the same host queue,
+    // so read that state here, even if the title recorded the lists itself.
+    // The present restores the original states; tracking needs no write.
+    let state = texture.state.load(Ordering::Relaxed);
+    let overlay = overlay.map(|over| (&over.texture, over.state.load(Ordering::Relaxed)));
+    let shown = host.present_planes(&texture.texture, state, overlay, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
