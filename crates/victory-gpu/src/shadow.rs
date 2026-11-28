@@ -1504,13 +1504,45 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Copies and comparisons for one caller complete independently of other
+/// callers sharing the workers.
+struct Batch {
+    left: std::sync::atomic::AtomicUsize,
+    gate: Mutex<()>,
+    done: std::sync::Condvar,
+}
+
+struct Work {
+    job: Job,
+    batch: Arc<Batch>,
+}
+
+impl Work {
+    fn run(self) {
+        (self.job)();
+        if self.batch.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Synchronize with the waiter between its check and sleep.
+            let _gate = self.batch.gate.lock().unwrap_or_else(|e| e.into_inner());
+            self.batch.done.notify_one();
+        }
+    }
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<Work>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+}
+
+impl Workers {
+    fn pop(&self, jobs: &mut std::collections::VecDeque<Work>) -> Option<Work> {
+        let job = jobs.pop_front()?;
+        self.there.fetch_sub(1, Ordering::AcqRel);
+        Some(job)
+    }
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -1530,9 +1562,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]. The override follows
+/// VIctory-BigCheese (c6ae8f7); the default is a quarter of logical CPUs.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or_else(
+                || std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+                |n| n.clamp(1, 15),
+            )
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1555,15 +1595,14 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
+                            if let Some(job) = workers.pop(&mut jobs) {
                                 break job;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    job.run();
                 }
             });
         }
@@ -1582,37 +1621,30 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // Like VIctory-BigCheese's indexed pool, avoid wrapping every queued
+    // job in a second boxed closure. Keep our shared queue and owned jobs.
+    let batch = Arc::new(Batch {
+        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        gate: Mutex::new(()),
+        done: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
-        }
+        workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
+        queue.extend(jobs.into_iter().map(|job| Work { job, batch: batch.clone() }));
     }
     workers.more.notify_all();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = workers.pop(&mut workers.jobs.lock().unwrap_or_else(|e| e.into_inner()));
         match job {
-            Some(job) => {
-                workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
-            }
+            Some(job) => job.run(),
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| batch.left.load(Ordering::Acquire) == 0);
+    let mut gate = batch.gate.lock().unwrap_or_else(|e| e.into_inner());
+    while batch.left.load(Ordering::Acquire) > 0 {
+        gate = batch.done.wait(gate).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1856,6 +1888,32 @@ mod wide_tests {
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
         }
+    }
+
+    #[test]
+    fn concurrent_callers_finish_their_own_jobs() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (id, n) in [2, 17, 61, 129].into_iter().enumerate() {
+                let start = &start;
+                scope.spawn(move || {
+                    let mut exact = true;
+                    for _ in 0..40 {
+                        let marks: Arc<[_]> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                        let jobs = (0..n).map(|i| {
+                            let marks = marks.clone();
+                            Box::new(move || {
+                                marks[i].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        }).collect();
+                        start.wait();
+                        wide(jobs);
+                        exact &= marks.iter().all(|m| m.load(Ordering::Relaxed) == 1);
+                    }
+                    assert!(exact, "caller {id}");
+                });
+            }
+        });
     }
 
     /// Copies cut into jobs copy every byte once: long ones, short ones

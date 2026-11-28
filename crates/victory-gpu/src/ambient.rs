@@ -31,6 +31,8 @@
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_PROBE_LIMIT=<1..4>` limits the light retained from the
 //! title's probes in estimate mode: 4 by default, 1 uses the estimate alone.
+//! `VICTORY_AMBIENT_FLOOR=<level>` adds a minimum of diffuse light in estimate
+//! mode, shaded by the same creases. It is off by default.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -87,11 +89,21 @@ enum Set {
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
     match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+        Some(level) => light_level(level).map_or(Set::Off, Set::Constant),
+        None => light_level(set).map_or(Set::Off, Set::Estimate),
     }
+}
+
+fn light_level(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// The diffuse floor from VIctory-BigCheese (fcf06b0). An estimate based on
+/// visible surfaces alone can approach black when all of them are dark.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| std::env::var("VICTORY_AMBIENT_FLOOR").ok().and_then(|v| light_level(&v)).unwrap_or(0.0))
 }
 
 fn set() -> Set {
@@ -393,7 +405,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     float3 found;
-    if (constant > 0.0) {
+    if (level <= 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
         light[p] = pack(found);
         return;
@@ -435,6 +447,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     was *= min(1.0, top / max(has, 1e-6));
     // At 1, even a differently tinted old probe cannot add to the estimate.
     float3 written = most == 1.0 ? found : max(was, found);
+    // Apply the floor after the probe cap so it cannot admit brighter history.
+    if (constant > 0.0) written = max(written, float3(1.0, 0.98, 0.94) * constant * open);
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -558,12 +572,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
+    let (level, constant, floor) = match set() {
         Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+        Set::Estimate(level) => (level, 0.0, floor()),
+        Set::Constant(level) => (0.0, level, 0.0),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    if role != Role::Radiance && level > 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
@@ -574,14 +588,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 4 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, level, constant, floor, "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     list.keep(&pass.stats);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let floats = [level, constant.max(floor), strength, radius, 0.1, 0.45];
     let mut words = [0u32; 15];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
@@ -621,7 +635,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if level > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }

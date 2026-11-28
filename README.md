@@ -146,8 +146,27 @@ These switches are off by default and can be supplied through `-More`:
 | `VICTORY_PORT_GUARD=1` | Changes how write guards coordinate faults and refreshes. |
 | `VICTORY_PORT_JOURNAL=1` | Changes how heap records and journal notes are gathered. |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b20b92c89a971855667670c28c5b45e7aaf0c4300ab22d4afaee2f11ed76c507 -->
+
+For a room that stays too dark without ray tracing, try adding
+`VICTORY_AMBIENT_FLOOR = '0.02'` to your existing `-More` table. This is a
+starting point for comparison, in the same units as `VICTORY_AMBIENT=constant:<level>`.
+The floor is off by default and applies only to the diffuse estimate. It
+does not raise the cap on retained probes.
+
+`VICTORY_WIDE_THREADS` sets the number of helper threads for buffer
+refreshes and copy-back (1 to 15). The default is a quarter of logical CPUs,
+with 2 to 6 helpers. Compare the same route before changing it permanently.
+
+The ambient floor and worker tuning were adapted from
+[VIctory-BigCheese's AMD branch](https://github.com/computermakemegta6/VIctory-BigCheese/tree/amd).
+
 See [the detailed command and switch guide](docs/README-fxceless.md) for direct
 CLI usage, controls and diagnostics.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Performance and status
 
