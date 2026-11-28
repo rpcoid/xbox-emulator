@@ -1067,6 +1067,9 @@ impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
+        } else if !self.held.is_empty() {
+            // A hold belongs to the old write, not this replacement.
+            self.held.remove(&index);
         }
     }
 
@@ -1074,6 +1077,9 @@ impl TextureQueue {
         let was = self.slots.remove(&index).is_some();
         if was {
             self.queued.set(index, false);
+            if !self.held.is_empty() {
+                self.held.remove(&index);
+            }
         }
         was
     }
@@ -1111,13 +1117,14 @@ impl TextureQueue {
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
-    /// the order to serve them: alternate retries with new writes, starting
-    /// with a retry. Within each group alternate newest and oldest writes.
+    /// the order to serve them: alternate retries with new writes, changing
+    /// which group starts each frame. Within each group alternate newest and
+    /// oldest writes.
     /// This gives textures for the current shot a turn even when earlier
     /// textures are still waiting for their memory.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.scan(frame, max != 0).0, max)
+        Self::in_order(self.scan(frame, max != 0).0, max, frame)
     }
 
     /// Gather candidates and count the queue in one walk under its lock.
@@ -1143,15 +1150,22 @@ impl TextureQueue {
 
     /// Keep only the entries that can be returned, in the same order as a
     /// full sort. Streaming can leave tens of thousands of slots due.
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
         let count = max.min(again.len() + fresh.len());
-        let retries = count.div_ceil(2).clamp(count.saturating_sub(fresh.len()), again.len());
+        let retry_first = frame.is_multiple_of(2);
+        let retry_share = if retry_first { count.div_ceil(2) } else { count / 2 };
+        let retries = retry_share.clamp(count.saturating_sub(fresh.len()), again.len());
         let mut again = Self::order_ends(&mut again, retries);
         let mut fresh = Self::order_ends(&mut fresh, count - retries);
         let mut order = Vec::with_capacity(count);
         while order.len() < count {
-            order.extend(again.next());
-            order.extend(fresh.next());
+            if retry_first {
+                order.extend(again.next());
+                order.extend(fresh.next());
+            } else {
+                order.extend(fresh.next());
+                order.extend(again.next());
+            }
         }
         order
     }
@@ -1972,7 +1986,7 @@ impl HostHeap {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             textures.scan(frame, max != 0)
         };
-        (TextureQueue::in_order(due, max), census)
+        (TextureQueue::in_order(due, max, frame), census)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -5684,7 +5698,7 @@ mod tests {
                     q.partly(slot, q.writes, 40, 1024);
                 }
             }
-            for frame in [39, 40, 90] {
+            for frame in [39, 40, 41, 90, 91] {
                 // Model the priority independently from known write order.
                 let mut again = std::collections::VecDeque::new();
                 let mut fresh = std::collections::VecDeque::new();
@@ -5700,10 +5714,17 @@ mod tests {
                 }
                 let mut expected = Vec::new();
                 while !again.is_empty() || !fresh.is_empty() {
-                    expected.extend(again.pop_front());
-                    expected.extend(fresh.pop_front());
-                    expected.extend(again.pop_back());
-                    expected.extend(fresh.pop_back());
+                    if frame % 2 == 0 {
+                        expected.extend(again.pop_front());
+                        expected.extend(fresh.pop_front());
+                        expected.extend(again.pop_back());
+                        expected.extend(fresh.pop_back());
+                    } else {
+                        expected.extend(fresh.pop_front());
+                        expected.extend(again.pop_front());
+                        expected.extend(fresh.pop_back());
+                        expected.extend(again.pop_back());
+                    }
                 }
                 for cap in [0, 1, 2, 37, 52, 53, 119, 256, 257, 300] {
                     assert_eq!(q.due(frame, cap), expected[..cap.min(expected.len())]);
@@ -5736,7 +5757,8 @@ mod tests {
             q.later(17, w17, frame, 4);
             assert!(!q.due(frame + wait - 1, 100).iter().any(|d| d.0 == 17));
             frame += wait;
-            assert_eq!(q.due(frame, 2), [(17, w17), (5, 9)]);
+            let expected = if frame % 2 == 0 { [(17, w17), (5, 9)] } else { [(5, 9), (17, w17)] };
+            assert_eq!(q.due(frame, 2), expected);
         }
         assert_eq!(q.census(9)[2], 1);
         q.done(17, w17);
@@ -5767,6 +5789,20 @@ mod tests {
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
     }
 
+    #[test]
+    fn one_slot_per_frame_gives_new_textures_a_turn() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let retry = q.writes;
+        q.partly(1, retry, 0, 4096);
+        q.written(2, 1, 0, false);
+        assert_eq!(q.due(100, 1), [(1, retry)]);
+        assert_eq!(q.due(101, 1), [(2, q.writes)]);
+        assert_eq!(q.due(101, 1), q.due(101, 1), "repeated looks in a frame stay ordered");
+        q.done(2, q.writes);
+        assert_eq!(q.due(103, 1), [(1, retry)]);
+    }
+
     /// Slots held back for lack of room on the card are not handed out
     /// until their frame, keep their place, are not counted as waiting
     /// for their memory, and all come back at once when the card has room;
@@ -5791,6 +5827,12 @@ mod tests {
         assert_eq!(q.due(101, 100), due);
         // Slot 21 is written again while held: due as written.
         q.written(21, 3, 0, false);
+        assert!(!q.held.contains_key(&21));
+        // A removed slot should not accumulate in the hold map either.
+        let (index, write) = due.iter().copied().find(|&(index, _)| index == 22).unwrap();
+        q.hold(index, write, 101);
+        q.remove(index);
+        assert!(!q.held.contains_key(&index));
         assert!(q.due(3, 100).iter().any(|d| d.0 == 21));
         // Room again at frame 5: slot 20 is due at once, and only it was
         // still held as it was.

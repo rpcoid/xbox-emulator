@@ -2458,13 +2458,18 @@ impl State {
         // Retry by the title's frame period, not by gaps between passes:
         // an early pass and a regular pass can run in the same frame.
         let now = crate::host::now_ms();
-        let most = match look_ms() {
-            Some(ms) => texture_budget::retry_frames(ms, frame_ms(frame, now)),
-            None => {
+        let (retry_ms, hold_ms) = look_ms();
+        let (most, hold_most) = match (retry_ms, hold_ms) {
+            (Some(retry), Some(hold)) => {
+                let period = frame_ms(frame, now);
+                (texture_budget::retry_frames(retry, period), texture_budget::retry_frames(hold, period))
+            }
+            _ => {
                 // VICTORY_TEXTURE_LOOK_MS=0 restores the old pass-based policy.
                 static PASSED: AtomicU64 = AtomicU64::new(0);
                 let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-                (4000 / took).clamp(16, 256)
+                let frames = (4000 / took).clamp(16, 256);
+                (frames, frames)
             }
         };
         // What a table entry of a texture a shader samples says.
@@ -2647,9 +2652,9 @@ impl State {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
+                        // (`hold_most`), or until the card has room; the pass
                         // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
+                        host.texture_slot_held(index, write, frame + hold_most);
                         if refused > 1024 {
                             break;
                         }
@@ -4773,16 +4778,12 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 /// Target maximum interval between retries of a texture whose memory is
 /// missing, expressed in milliseconds of recent title frames. The check
 /// remains subject to queue and frame budgets. VICTORY_TEXTURE_LOOK_MS
-/// defaults to 4000; zero restores the original pass-based estimate.
-fn look_ms() -> Option<u64> {
-    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(4000);
-        (ms != 0).then_some(ms)
-    })
+/// defaults to 1000; zero restores the original pass-based estimate. Slots
+/// held for lack of VRAM retain a 4000 ms default to avoid repeated allocation
+/// attempts; an explicit nonzero value controls both deadlines.
+fn look_ms() -> (Option<u64>, Option<u64>) {
+    static MS: std::sync::OnceLock<(Option<u64>, Option<u64>)> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| texture_budget::retry_intervals(std::env::var("VICTORY_TEXTURE_LOOK_MS").ok().as_deref()))
 }
 
 /// The milliseconds of a frame lately (a mean over the last frames), from

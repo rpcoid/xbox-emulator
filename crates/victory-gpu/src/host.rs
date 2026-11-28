@@ -8027,12 +8027,71 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+/// Build the serial refresh plan as the deferred steps are read. Each copy
+/// keeps its first-touch order, even when that touch is a GPU write.
+struct FrontPlan<T> {
+    at: ByCopy<usize>,
+    spans: Vec<FrontSpan<T>>,
+    part: u32,
+    last: usize,
+}
+
+struct FrontSpan<T> {
+    key: usize,
+    range: (usize, usize),
+    given: u32,
+    copy: Option<T>,
+}
+
+impl<T> FrontPlan<T> {
+    fn new() -> Self {
+        Self { at: ByCopy::default(), spans: Vec::new(), part: 1, last: usize::MAX }
+    }
+
+    fn touch(&mut self, key: usize) -> &mut FrontSpan<T> {
+        // Deferred steps often refer to the same copy in succession.
+        if !self.spans.get(self.last).is_some_and(|span| span.key == key) {
+            self.last = *self.at.entry(key).or_insert_with(|| {
+                self.spans.push(FrontSpan { key, range: (usize::MAX, 0), given: 0, copy: None });
+                self.spans.len() - 1
+            });
+        }
+        &mut self.spans[self.last]
+    }
+
+    fn refresh(&mut self, key: usize, from: usize, to: usize, copy: impl FnOnce() -> T) {
+        let part = self.part;
+        let span = self.touch(key);
+        if span.given != part {
+            span.copy.get_or_insert_with(copy);
+            span.range = (span.range.0.min(from), span.range.1.max(to));
+        }
+    }
+
+    fn write(&mut self, key: usize) {
+        let part = self.part;
+        self.touch(key).given = part;
+    }
+
+    fn next_part(&mut self) {
+        self.part += 1;
+    }
+
+    fn finish(self) -> Vec<(T, usize, usize)> {
+        self.spans.into_iter().filter_map(|span| {
+            let (from, to) = span.range;
+            if from < to { Some((span.copy?, from, to)) } else { None }
+        }).collect()
+    }
+}
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
+#[cfg(test)]
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     let mut at: ByCopy<usize> = ByCopy::default();
     // (Copy, from, to), in the order they come, and the part that gave it to
@@ -8079,7 +8138,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
 
-/// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
+/// One list's part of [`FrontPlan`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 struct ListFront {
     /// The copies it touches, in the order of their first touch, each with
@@ -8093,7 +8152,7 @@ struct ListFront {
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
-/// A list's steps as [`front_spans`] takes them, folded per copy
+/// A list's steps as [`FrontPlan`] takes them, folded per copy
 /// ([`ListFront`]).
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
@@ -8150,7 +8209,7 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
     copies
 }
 
-/// [`front_spans`] of the lists whose parts are `lists` ([`fold_touches`]), a
+/// [`FrontPlan`] of the lists whose parts are `lists` ([`fold_touches`]), a
 /// new part of the submission beginning at each of `parts`: the same spans,
 /// in the same order (`front_tests`).
 fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
@@ -8198,7 +8257,7 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{FrontPlan, Touch, fold_touches, front_spans, join_keys};
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
@@ -8237,7 +8296,17 @@ mod front_tests {
                 }
                 folds.push(fold_touches(mine.into_iter()));
             }
+            let mut plan = FrontPlan::new();
+            for touch in &whole {
+                match *touch {
+                    Touch::Refresh(key, from, to) => plan.refresh(key, from, to, || key),
+                    Touch::Write(key) => plan.write(key),
+                    Touch::Part => plan.next_part(),
+                    _ => {}
+                }
+            }
             let want = front_spans(whole.into_iter());
+            assert_eq!(plan.finish(), want, "serial plan, parts {parts:?}");
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
         }
@@ -8255,6 +8324,7 @@ enum Touch {
     Title,
     Nothing,
     /// Another part of the submission begins.
+    #[cfg(test)]
     Part,
 }
 
@@ -8278,7 +8348,9 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
                 }
             }
             Touch::Title => break,
-            Touch::Nothing | Touch::Part => {}
+            Touch::Nothing => {},
+            #[cfg(test)]
+            Touch::Part => {}
         }
     }
     spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
@@ -8504,25 +8576,20 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut plan = FrontPlan::new();
+        let textures = wide_textures();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                touches.push(Touch::Part);
+                plan.next_part();
             }
-            let mut last = 0;
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if key != last {
-                            copies.entry(key).or_insert_with(|| shadow.clone());
-                            last = key;
-                        }
-                        touches.push(Touch::Refresh(key, *at, *at + *len));
+                        plan.refresh(key, *at, *at + *len, || shadow.clone());
                     }
-                    Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(upload) if wide_textures() => {
+                    Step::GpuWrite(shadow, ..) => plan.write(std::sync::Arc::as_ptr(shadow) as usize),
+                    Step::Texture(upload) if textures => {
                         if self.texture_due(&upload.staging) {
                             due.push(upload.staging.clone());
                         }
@@ -8532,10 +8599,7 @@ impl Batch {
             }
         }
         planning.next("refreshes in front: the spans");
-        let spans: Vec<_> = front_spans(touches.into_iter())
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
-            .collect();
+        let spans = plan.finish();
         self.refresh_spans(spans, due, planning);
     }
 
