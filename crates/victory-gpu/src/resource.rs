@@ -2145,6 +2145,9 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // Include the registry lock, candidate scan and sort in the cost of
+    // finding idle textures. Under pressure they can dominate the sweep.
+    let began = std::time::Instant::now();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -2175,7 +2178,6 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2235,8 +2237,8 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// Since the start: looks of [`let_go_idle`], their microseconds, and the
-/// longest one's.
+/// Since the start: idle texture sweeps, total microseconds including the
+/// candidate scan and sort, and the longest sweep in microseconds.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
