@@ -1106,36 +1106,64 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.scan(frame, max != 0).0, max)
     }
 
-    /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
+    /// Gather candidates and count the queue in one walk under its lock.
+    fn scan(&self, frame: u64, collect_due: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
-        }
-        due
-    }
-
-    /// What [`TextureQueue::due`] says of `due` (with nothing held: some
-    /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+                if collect_due {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
             }
         }
-        order.truncate(max);
+        (due, census)
+    }
+
+    /// Keep only the entries that can be returned, in the same order as a
+    /// full sort. Streaming can leave tens of thousands of slots due.
+    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        if max < again.len() {
+            again.select_nth_unstable_by(max, newest_first);
+            again.truncate(max);
+        }
+        again.sort_unstable_by(newest_first);
+        let count = (max - again.len()).min(fresh.len());
+        let mut order = Vec::with_capacity(again.len() + count);
+        order.extend(again.into_iter().map(|(_, index, write)| (index, write)));
+        if count == 0 {
+            return order;
+        }
+        let (new_count, old_count) = (count.div_ceil(2), count / 2);
+        let old_start = fresh.len() - old_count;
+        if count < fresh.len() {
+            fresh.select_nth_unstable_by(new_count, newest_first);
+            if old_count != 0 {
+                fresh[new_count..].select_nth_unstable_by(old_start - new_count, newest_first);
+            }
+            fresh[..new_count].sort_unstable_by(newest_first);
+            fresh[old_start..].sort_unstable_by(newest_first);
+        } else {
+            fresh.sort_unstable_by(newest_first);
+        }
+        let (new, old) = (&fresh[..new_count], &fresh[old_start..]);
+        for (i, &(_, slot, write)) in new.iter().enumerate() {
+            order.push((slot, write));
+            if let Some(&(_, slot, write)) = old.iter().rev().nth(i) {
+                order.push((slot, write));
+            }
+        }
         order
     }
 
@@ -1239,20 +1267,9 @@ impl TextureQueue {
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
+    #[cfg(test)]
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.scan(frame, false).1
     }
 }
 
@@ -1935,11 +1952,11 @@ impl HostHeap {
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
+    /// ([`TextureQueue::scan`]).
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.scan(frame, max != 0)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -5602,11 +5619,44 @@ mod tests {
         }
     }
 
-    /// The queue of textures picked by index serves the slots looked at
-    /// before first, then the newest write and the oldest in turns; a
-    /// slot whose memory is not there is looked at again after
-    /// 1, 2, 4 frames up to the limit; and what the pass reports about a
-    /// slot written again meanwhile is dropped.
+    #[test]
+    fn limiting_the_texture_queue_keeps_the_full_order_prefix() {
+        let mut q = TextureQueue::default();
+        for i in 0..257u32 {
+            let slot = (i * 17) % 257;
+            q.written(slot, u64::from(i) / 3, 0, false);
+            if i % 5 == 0 {
+                q.partly(slot, q.writes, 40, 1024);
+            }
+        }
+        for frame in [39, 40, 90] {
+            // Model the priority independently from known write order.
+            let mut again = Vec::new();
+            let mut fresh = std::collections::VecDeque::new();
+            for i in 0..257u32 {
+                let entry = ((i * 17) % 257, u64::from(i) + 1);
+                if i % 5 == 0 {
+                    if frame >= 40 {
+                        again.insert(0, entry);
+                    }
+                } else {
+                    fresh.push_front(entry);
+                }
+            }
+            let mut expected = again;
+            while let Some(new) = fresh.pop_front() {
+                expected.push(new);
+                expected.extend(fresh.pop_back());
+            }
+            for cap in [0, 1, 2, 37, 52, 53, 119, 256, 257, 300] {
+                assert_eq!(q.due(frame, cap), expected[..cap.min(expected.len())]);
+            }
+        }
+    }
+
+    /// The queue serves slots looked at before first, then alternates
+    /// between its newest and oldest writes. A retry backs off, and a
+    /// later write invalidates the result of work on the previous write.
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

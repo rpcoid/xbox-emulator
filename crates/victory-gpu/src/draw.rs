@@ -24,6 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod texture_budget;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2281,6 +2283,29 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
+        // VICTORY_TEXTURE_FRAME_MS caps speculative texture work across all
+        // passes, including queue maintenance; 0 restores per-pass limits.
+        // Required material bakes still get their own budget.
+        static FRAME_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static TIME: std::sync::LazyLock<std::sync::Mutex<texture_budget::FrameBudget>> =
+            std::sync::LazyLock::new(Default::default);
+        let frame = crate::frame::current();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let budget_ms = *FRAME_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_FRAME_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32)
+        });
+        let pass = if !required && budget_ms != 0 {
+            let Some(pass) = texture_budget::Pass::try_begin(
+                &TIME,
+                frame,
+                std::time::Duration::from_millis(budget_ms),
+            ) else {
+                return;
+            };
+            Some(pass)
+        } else {
+            None
+        };
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2298,7 +2323,6 @@ impl State {
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
@@ -2412,7 +2436,6 @@ impl State {
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.)
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
@@ -2424,11 +2447,15 @@ impl State {
                 crate::texture::live_staging_bytes(),
             )
         };
+        let span = pass.as_ref().map_or(span, |pass| span.min(pass.left()));
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+        for (n, (index, write)) in due.into_iter().enumerate() {
+            // Make progress even when gathering the queue took the whole
+            // allowance. Every further slot is subject to the deadline.
+            let time_up = (n != 0 || pass.is_none()) && began.elapsed() >= span;
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || time_up {
                 served = false;
                 break;
             }

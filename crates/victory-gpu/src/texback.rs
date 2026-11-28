@@ -69,6 +69,91 @@ struct Ticket {
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+const BUFFER_ALIGNMENT: u64 = 64 << 10;
+const POOL_LIMIT: u64 = 8 << 20;
+
+struct BufferPool<T> {
+    free: Vec<(u64, T)>,
+    bytes: u64,
+}
+
+impl<T> BufferPool<T> {
+    const fn new() -> Self {
+        Self { free: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        let index = self.free.iter().position(|(bytes, _)| *bytes == size)?;
+        self.bytes -= size;
+        Some(self.free.swap_remove(index).1)
+    }
+
+    fn put(&mut self, size: u64, buffer: T) -> Result<(), T> {
+        if size > POOL_LIMIT - self.bytes {
+            return Err(buffer);
+        }
+        self.free.push((size, buffer));
+        self.bytes += size;
+        Ok(())
+    }
+}
+
+static BUFFERS: Mutex<BufferPool<ID3D12Resource>> = Mutex::new(BufferPool::new());
+
+/// This lease follows the recorded list: returning it before the list
+/// is reset or dropped would let another submission write into it.
+struct ReadbackBuffer {
+    resource: Option<ID3D12Resource>,
+    size: u64,
+}
+
+impl ReadbackBuffer {
+    fn new(host: &crate::host::Host, size: u64) -> Option<Self> {
+        let size = size.max(1).checked_next_multiple_of(BUFFER_ALIGNMENT)?;
+        let reused = BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+        let resource = if let Some(resource) = reused {
+            REUSED.fetch_add(1, Ordering::Relaxed);
+            resource
+        } else {
+            let resource = host.read_back_buffer(size)?;
+            ALLOCATED.fetch_add(1, Ordering::Relaxed);
+            resource
+        };
+        Some(Self { resource: Some(resource), size })
+    }
+
+    fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("readback buffer is leased")
+    }
+}
+
+impl Drop for ReadbackBuffer {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            // Release driver memory outside the lock when the pool is full.
+            let kept = BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).put(self.size, resource);
+            drop(kept);
+        }
+    }
+}
+
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static REUSED: AtomicU64 = AtomicU64::new(0);
+static LAND_US: AtomicU64 = AtomicU64::new(0);
+static LANDED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn line(frames: f64) {
+    let [allocated, reused, land_us, bytes] = [&ALLOCATED, &REUSED, &LAND_US, &LANDED_BYTES]
+        .map(|count| count.swap(0, Ordering::Relaxed) as f64 / frames);
+    if allocated + reused + bytes > 0.0 {
+        tracing::info!(
+            "texture readback per frame: {allocated:.1} new buffers, {reused:.1} reused; {:.2} ms CPU landing {:.2} MiB",
+            land_us / 1000.0,
+            bytes / (1 << 20) as f64,
+        );
+    }
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,7 +211,7 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: ReadbackBuffer,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -177,11 +262,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = ReadbackBuffer::new(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            pResource: unsafe { std::mem::transmute_copy(buffer.resource()) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
@@ -201,6 +286,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
+    let started = std::time::Instant::now();
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
@@ -218,9 +304,10 @@ pub(crate) fn land(back: &Back) {
         return;
     }
     let mut data = std::ptr::null_mut();
+    let buffer = back.buffer.resource();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
             return;
         }
     }
@@ -235,13 +322,15 @@ pub(crate) fn land(back: &Back) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    LAND_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    LANDED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
@@ -252,6 +341,22 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readback_pool_reuses_only_a_matching_returned_buffer_and_caps_idle_bytes() {
+        let mut pool = BufferPool::new();
+        let size = POOL_LIMIT / 2;
+        assert_eq!(pool.put(size, 1), Ok(()));
+        assert_eq!(pool.put(size, 2), Ok(()));
+        assert_eq!(pool.put(size, 3), Err(3));
+        assert_eq!(pool.take(size - BUFFER_ALIGNMENT), None);
+        assert_eq!(pool.take(size), Some(1));
+        assert_eq!(pool.take(size), Some(2));
+        assert_eq!(pool.take(size), None);
+        assert_eq!(pool.put(POOL_LIMIT + BUFFER_ALIGNMENT, 4), Err(4));
+        assert_eq!(pool.put(POOL_LIMIT, 5), Ok(()));
+        assert_eq!(pool.take(POOL_LIMIT), Some(5));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

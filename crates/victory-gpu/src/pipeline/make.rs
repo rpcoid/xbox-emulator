@@ -471,13 +471,19 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     let waited = started.elapsed().min(left);
     waiting.end();
-    if screen && waited > Duration::from_millis(500) {
+    if waited > Duration::from_millis(500) && screen {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
+    } else if waited >= Duration::from_millis(33) {
+        static STALLS: AtomicU64 = AtomicU64::new(0);
+        let stalls = STALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if stalls.is_power_of_two() {
+            tracing::info!(frame, screen, stalls, key = p.key, ms = waited.as_millis() as u64, ready = p.made.get().is_some(), "frame waited for a host pipeline");
+        }
     }
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +522,7 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (configured_workers() / 4).max(1)
         }
     })
 }
@@ -639,17 +645,20 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     }
 }
 
+fn configured_workers() -> usize {
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| worker_count(
+        std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+    ))
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
+        let workers = configured_workers();
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         guard_start();
