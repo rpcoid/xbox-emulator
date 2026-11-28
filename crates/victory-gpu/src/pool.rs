@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -30,48 +30,80 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// Keep at most as many empty texture heaps as the default prewarm needs.
+const SPARE_KEPT: usize = 12;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+const WARM_PERCENT: u64 = 85;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// An OOM may have happened between sweeps, even with host RAM controls off.
+static TRIM_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+pub(crate) fn request_trim() {
+    TRIM_PENDING.store(true, Ordering::Relaxed);
+}
+
+/// Trim unused heaps at the maintenance tick, even if streaming has stalled
+/// and no allocation would visit the pool. The host RAM controls may reduce
+/// the caches further; an OOM asks both pools to release all their idle heaps.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
-        return;
-    }
-    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
-    // spares while the system is short of memory, and idle blocks let go now,
-    // not at the pool's next allocation.)
+    let emergency = TRIM_PENDING.swap(false, Ordering::Relaxed);
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = if emergency { 0 } else { spares(memory, crate::host::keep_freed() && !pressure) };
     SPARES.store(limit, Ordering::Relaxed);
+    let staging_limit = if emergency || crate::residency::critical_commit() {
+        0
+    } else if pressure {
+        1
+    } else {
+        limit
+    };
     let tick = now();
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+    let textures = trim_idle(&TEXTURES, tick, limit);
+    let staging = trim_idle(&STAGING, tick, staging_limit);
+    if emergency {
+        if textures.is_none() || staging.is_none() {
+            // A worker was using the pool. Try again on the next tick.
+            request_trim();
+        }
+        tracing::info!(
+            texture_mib = textures.unwrap_or(0) as u64 * (BLOCK >> 20),
+            staging_mib = staging.unwrap_or(0) as u64 * (BLOCK >> 20),
+            "allocation pressure: reclaimed empty pool blocks"
+        );
     }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
-        pool.reclaim(tick, staging_limit, true);
+}
+
+/// Remove only wholly free blocks. Release the handles outside the pool lock.
+fn trim_idle<B: Clone>(pool: &Mutex<Pool<B>>, now: u64, limit: usize) -> Option<usize> {
+    let mut retired = Vec::new();
+    {
+        let mut pool = pool.try_lock().ok()?;
+        pool.reclaim(now, limit, true, |memory| retired.push(memory));
     }
+    Some(retired.len())
+}
+
+fn budget_mark(budget: u64) -> u64 {
+    (u128::from(budget) * u128::from(WARM_PERCENT) / 100) as u64
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && used < budget_mark(budget) => SPARE_KEPT,
         _ => SPARE,
+    }
+}
+
+/// Check the actual committed footprint of a new block. At the hard budget,
+/// prefer the caller's smaller committed-resource fallback to a whole heap.
+/// Spares need a tighter limit, and can wait if DXGI has no measurement.
+fn can_grow_pool(memory: Option<[u64; 4]>, growth: Growth) -> bool {
+    match growth {
+        Growth::Needed => memory.is_none_or(|[budget, used, ..]| budget.saturating_sub(used) >= BLOCK),
+        Growth::Ahead => memory.is_some_and(|[budget, used, ..]| budget_mark(budget).saturating_sub(used) >= BLOCK),
     }
 }
 
@@ -204,6 +236,12 @@ struct Block<B> {
     since: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Growth {
+    Needed,
+    Ahead,
+}
+
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
@@ -215,17 +253,18 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    retry_warm_at: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, retry_warm_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
-    fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+    fn take(&mut self, len: u64, align: u64, now: u64, mut make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+        self.take_ripe(len, align, now, Ripe::ALL, |_| make())
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -236,7 +275,7 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
+        mut make: impl FnMut(Growth) -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -275,7 +314,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let memory = self.grow(now, Growth::Needed, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -289,7 +328,7 @@ impl<B: Clone> Pool<B> {
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
             if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
+                && let Some(memory) = self.grow(now, Growth::Ahead, &mut make)
             {
                 self.add(memory, ripe.started);
             }
@@ -303,13 +342,17 @@ impl<B: Clone> Pool<B> {
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
-    fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+    fn grow(&mut self, now: u64, growth: Growth, make: &mut impl FnMut(Growth) -> Option<B>) -> Option<B> {
+        if now < self.retry_growth_at || matches!(growth, Growth::Ahead) && now < self.retry_warm_at {
             return None;
         }
-        let block = make();
+        let block = make(growth);
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            let retry = now.saturating_add(crate::residency::ALLOCATION_BACKOFF_MS);
+            match growth {
+                Growth::Needed => self.retry_growth_at = retry,
+                Growth::Ahead => self.retry_warm_at = retry,
+            }
         }
         block
     }
@@ -333,12 +376,12 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, SPARES.load(Ordering::Relaxed), false, drop);
     }
 
     /// [`Pool::rested`] with at most `limit` empty blocks kept; `sweep`: the
     /// empty blocks are looked at even if no piece came back.
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool, mut release: impl FnMut(B)) {
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -357,8 +400,8 @@ impl<B: Clone> Pool<B> {
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
-                    if spare > most {
-                        *block = None;
+                    if spare > most && let Some(block) = block.take() {
+                        release(block.memory);
                     }
                 }
             }
@@ -659,6 +702,19 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+fn note_growth_error(error: &windows::core::Error, growth: Growth) {
+    if matches!(growth, Growth::Ahead) {
+        // The texture already fits. Keep uploading even if its spare failed.
+        if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+            request_trim();
+        }
+        tracing::debug!(%error, "could not warm a spare texture heap");
+    } else {
+        crate::residency::allocation_error(error);
+        tracing::warn!(%error, "could not allocate a texture heap");
+    }
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -688,7 +744,10 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), |growth| {
+        if !can_grow_pool(crate::host::host().and_then(|host| host.video_memory()), growth) {
+            return None;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -698,13 +757,13 @@ pub(crate) unsafe fn texture(
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
+            note_growth_error(&e, growth);
+            return None;
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
         {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
+            note_growth_error(&e, growth);
             return None;
         }
         heap
@@ -766,6 +825,35 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_spare_does_not_block_growth_for_the_next_texture() {
+        let mut pool = Pool::new(SPARE_KEPT);
+        let ripe = Ripe { started: 1, finished: 1, ahead: 1 };
+        let mut warmed = 0;
+        let mut needed = 0;
+        let mut make = |growth| match growth {
+            Growth::Ahead => { warmed += 1; None }
+            Growth::Needed => { needed += 1; Some(needed) }
+        };
+        assert!(pool.take_ripe(BLOCK, 1, 100, ripe, &mut make).is_some());
+        assert!(pool.take_ripe(BLOCK, 1, 101, ripe, &mut make).is_some());
+        assert_eq!((needed, warmed), (2, 1));
+    }
+
+    #[test]
+    fn heap_growth_respects_the_budget_and_spares_keep_more_headroom() {
+        let budget = 15 << 30;
+        let at = |used| Some([budget, used, 0, 0]);
+        let limit = budget_mark(budget);
+        assert!(can_grow_pool(at(limit - BLOCK), Growth::Ahead));
+        assert!(!can_grow_pool(at(limit - BLOCK + 1), Growth::Ahead));
+        assert!(can_grow_pool(at(budget - BLOCK), Growth::Needed));
+        assert!(!can_grow_pool(at(budget - BLOCK + 1), Growth::Needed));
+        assert!(!can_grow_pool(at(budget + BLOCK), Growth::Needed));
+        assert!(!can_grow_pool(None, Growth::Ahead));
+        assert!(can_grow_pool(None, Growth::Needed));
+    }
+
+    #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
         let mut pool = Pool::new(STAGING_KEPT);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
@@ -774,17 +862,23 @@ mod tests {
         for i in 0..12 {
             pool.add(i, 0);
         }
-        pool.reclaim(0, SPARE_KEPT, true);
-        assert_eq!(pool.blocks(), STAGING_KEPT + 1);
-        pool.reclaim(REST - 1, SPARE, true);
-        assert_eq!(pool.blocks(), SPARE + 1);
-        assert_eq!(pool.resting.len(), 1);
-        pool.reclaim(REST, 0, true);
-        assert_eq!(pool.blocks(), 1);
-        assert!(pool.resting.is_empty());
-        pool.give(held, REST);
-        pool.reclaim(2 * REST, 0, true);
-        assert_eq!(pool.blocks(), 0);
+        let pool = Mutex::new(pool);
+        assert_eq!(trim_idle(&pool, 0, SPARE_KEPT), Some(4));
+        // A busy pool is deferred to a later tick.
+        let busy = pool.lock().unwrap();
+        assert_eq!(trim_idle(&pool, 0, SPARE), None);
+        drop(busy);
+        assert_eq!(trim_idle(&pool, REST - 1, SPARE), Some(STAGING_KEPT - SPARE));
+        assert_eq!(pool.lock().unwrap().resting.len(), 1);
+        assert_eq!(trim_idle(&pool, REST, 0), Some(SPARE));
+        {
+            let mut pool = pool.lock().unwrap();
+            assert_eq!(pool.blocks(), 1);
+            assert!(pool.resting.is_empty());
+            pool.give(held, REST);
+        }
+        assert_eq!(trim_idle(&pool, 2 * REST, 0), Some(1));
+        assert_eq!(pool.lock().unwrap().blocks(), 0);
     }
 
     #[test]
@@ -854,7 +948,7 @@ mod tests {
         pool.add(2, 6);
         pool.add(3, 6);
         let ripe = Ripe { started: 9, finished: 4, ahead: 1 };
-        let make = || panic!("there is space in the pool");
+        let make = |_| panic!("there is space in the pool");
         let (piece, memory, _) = pool.take_ripe(BLOCK, 65536, 0, ripe, make).unwrap();
         assert_eq!((piece.block, piece.start, memory), (2, 0, 2));
         let (piece, memory, _) = pool.take_ripe(BLOCK, 65536, 0, ripe, make).unwrap();
@@ -870,7 +964,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, |_| make()).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -886,7 +980,7 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), |_| make()).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);

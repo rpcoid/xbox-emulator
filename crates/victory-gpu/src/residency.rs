@@ -8,8 +8,8 @@
 //! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
 //! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
 //! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
-//! Off, nothing here changes anything, except that for 500 ms after the card
-//! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
+//! Even with host RAM controls off, E_OUTOFMEMORY requests reclamation of
+//! empty pool blocks and pauses texture passes for 500 ms ([`upload_refused`]).
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -40,6 +40,7 @@ pub(crate) const ALLOCATION_BACKOFF_MS: u64 = 500;
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        crate::pool::request_trim();
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(ALLOCATION_BACKOFF_MS), Ordering::Relaxed);
     }
 }
