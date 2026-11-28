@@ -2310,9 +2310,9 @@ fn rehash_runs() -> bool {
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
-/// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// card's memory: upload hash runs and pieces, then compare runs, pieces
+/// compared, and duplicate piece hashes avoided after the lists.
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
@@ -2326,6 +2326,52 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
+}
+
+/// A GPU comparison can cover several disjoint byte ranges in one copy.
+struct CompareRun {
+    /// Index of the first range, for the shadow and comparison mode.
+    range: usize,
+    span: crate::shadow::CardSpan,
+    at: u32,
+}
+
+struct CompareBatch {
+    runs: Vec<CompareRun>,
+    next: u32,
+    limit: u32,
+    avoided: u64,
+}
+
+impl CompareBatch {
+    fn new(next: u32, limit: u32) -> Self {
+        Self { runs: Vec::new(), next, limit, avoided: 0 }
+    }
+
+    /// Reserve dwords for a range in a single shadow, in increasing piece
+    /// order. Hashing uses the whole piece regardless of the byte range.
+    /// The original range keeps its own clipped copy-back bounds and an
+    /// offset into the shared result. Never join across shadows, modes or
+    /// gaps. A range that cannot fit still takes the normal fetch fallback.
+    fn add(&mut self, first_run: usize, range: usize, span: crate::shadow::CardSpan) -> Option<u32> {
+        let end = span.first + span.pieces;
+        if let Some(last) = self.runs.get_mut(first_run..).and_then(|runs| runs.last_mut()) {
+            let last_end = last.span.first + last.span.pieces;
+            if (last.span.first..=last_end).contains(&span.first) {
+                let added = end.saturating_sub(last_end);
+                let next = self.next.checked_add(added).filter(|&next| next <= self.limit)?;
+                self.next = next;
+                last.span.pieces += added;
+                last.span.to = last.span.to.max(span.to);
+                self.avoided += u64::from(span.pieces - added);
+                return Some(last.at + (span.first - last.span.first));
+            }
+        }
+        let at = self.next;
+        self.next = at.checked_add(span.pieces).filter(|&next| next <= self.limit)?;
+        self.runs.push(CompareRun { range, span, at });
+        Some(at)
+    }
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -2702,10 +2748,8 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range, in order: all
-/// of them flagged under any. Two ranges of a plan may hold parts of the same
-/// 64 KiB piece; the compare hashes the whole piece for each and stores
-/// the hash, so the second of them may find it stored already and not
-/// flag it.
+/// of them flagged under any. Several ranges can share one result. A range
+/// without a result still requests a fetch for all of its pieces.
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
     let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
@@ -2751,6 +2795,50 @@ mod relay_tests {
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod compare_batch_tests {
+    use super::CompareBatch;
+    use crate::shadow::CardSpan;
+
+    fn span(first: u32, pieces: u32) -> CardSpan {
+        CardSpan { from: first << 16, to: (first + pieces) << 16, first, pieces, skew: 0 }
+    }
+
+    #[test]
+    fn partial_writes_share_results_without_hashing_gaps() {
+        let mut batch = CompareBatch::new(19, 1024);
+        let low = CardSpan { from: 2, to: 64, ..span(0, 1) };
+        let high = CardSpan { from: 31_000, to: 71_000, ..span(0, 2) };
+        assert_eq!(batch.add(0, 0, low), Some(19));
+        assert_eq!(batch.add(0, 1, high), Some(19));
+        assert_eq!(batch.add(0, 2, span(2, 1)), Some(21));
+        assert_eq!(batch.add(0, 3, span(5, 2)), Some(22));
+        assert_eq!(batch.runs.iter().map(|r| (r.range, r.span.first, r.span.pieces, r.at)).collect::<Vec<_>>(),
+            [(0, 0, 3, 19), (3, 5, 2, 22)]);
+        assert_eq!((batch.next, batch.avoided), (24, 1));
+    }
+
+    #[test]
+    fn separate_copies_and_observations_cannot_share_results() {
+        let mut batch = CompareBatch::new(0, 1024);
+        assert_eq!(batch.add(0, 0, span(4, 1)), Some(0));
+        assert_eq!(batch.add(1, 1, span(4, 1)), Some(1));
+        assert_eq!(batch.add(2, 2, span(5, 1)), Some(2));
+        assert_eq!(batch.runs.len(), 3);
+    }
+
+    #[test]
+    fn insufficient_result_room_leaves_existing_slots_intact() {
+        let mut batch = CompareBatch::new(120, 122);
+        assert_eq!(batch.add(0, 0, span(1, 2)), Some(120));
+        assert_eq!(batch.add(0, 1, span(2, 2)), None);
+        assert_eq!(batch.add(0, 2, span(2, 1)), Some(121));
+        assert_eq!(batch.add(1, 3, span(2, 1)), None);
+        assert_eq!(batch.next, 122);
+        assert_eq!(batch.runs[0].span.pieces, 2);
     }
 }
 
@@ -4640,8 +4728,9 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        let mut compared = CompareBatch::new(work.taken, (work.differs.2 / 4) as u32);
         for (shadow, ranges) in &declared {
+            let first_run = compared.runs.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4656,25 +4745,22 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let at = twin.then(|| compared.add(first_run, plan.ranges.len(), span)).flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: at.unwrap_or_default(),
+                    compared: at.is_some(),
                     picked: false,
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         for (shadow, from, len) in looked {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && let Some(at) = compared.add(compared.runs.len(), plan.ranges.len(), span)
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
@@ -4684,11 +4770,13 @@ impl Host {
                     compared: true,
                     picked: true,
                 });
-                at += span.pieces;
             }
         }
-        work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compared.runs.is_empty() {
+            CARD_PASSES[2].fetch_add(compared.runs.len() as u64, Ordering::Relaxed);
+            CARD_PASSES[3].fetch_add(u64::from(compared.next - work.taken), Ordering::Relaxed);
+            CARD_PASSES[4].fetch_add(compared.avoided, Ordering::Relaxed);
+            work.taken = compared.next;
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -4713,7 +4801,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compared.runs {
+                        let r = &plan.ranges[run.range];
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
@@ -4721,8 +4810,7 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        card_pass(list, &run.span, size as u32, run.at, if flown && !r.picked { 2 } else { 1 });
                     }
                     list.Close()?;
                     list.cast()
@@ -9433,11 +9521,13 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
-                let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let [passes, pieces, compares, compared, duplicates] =
+                    [0, 1, 2, 3, 4].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if passes + compares > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare runs over \
+                         {compared:.0} pieces ({duplicates:.0} repeat hashes avoided)",
                         if rehash_runs() { "on" } else { "off" }
                     );
                 }
