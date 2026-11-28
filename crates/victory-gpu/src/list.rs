@@ -241,6 +241,31 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Keep a warm pool even under pressure: creating hundreds of new lists
+/// each frame is expensive. Only idle lists are counted or trimmed here.
+#[cfg(windows)]
+const IDLE_PRESSURE: usize = 256;
+
+/// Called by the host's memory sweep when residency reports pressure.
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists() {
+    let retired = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        // Driver destruction can be expensive. Release surplus lists in
+        // batches instead of freeing the full backlog during one submission.
+        let excess = idle.0.len().saturating_sub(IDLE_PRESSURE).min(32);
+        if excess == 0 {
+            return;
+        }
+        // Keep the most recently recycled lists. Release driver objects
+        // after unlocking, so recording threads can still take a list.
+        let retired: Vec<_> = idle.0.drain(..excess).collect();
+        idle.1 -= retired.iter().map(|Idle(_, bytes)| bytes).sum::<u64>();
+        retired
+    };
+    drop(retired);
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -280,7 +305,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let limit = if crate::residency::pressured() { IDLE_PRESSURE } else { IDLE_MOST.0 };
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -288,7 +314,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -372,9 +398,9 @@ pub(crate) fn cut_list(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
-/// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// Takes the host sides of the submitted `lists`, part by part ([`cut`]).
+/// As with [`detach`], the next reset gets an open host list on demand.
+/// What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -404,16 +430,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -462,8 +482,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it). The next reset gets an open host list on demand.
+/// Returns what was taken and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -476,17 +496,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             let uploads =
@@ -672,23 +686,34 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&(list, _)| list != this as usize);
-    // Every submission of the list has run (submissions are waited for).
+    // An asynchronous submission owns the previous list and its uploads.
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
-    {
+    let had_host = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-    }
+        let had_host = list.host.is_some();
+        if !had_host && crate::host::host().is_some() {
+            list.host = fresh_list();
+            if list.host.is_none() {
+                return windows::Win32::Foundation::E_OUTOFMEMORY.0;
+            }
+        }
+        had_host
+    };
     #[cfg(windows)]
     with_state(this, |host, state| {
-        host.reset();
+        // A list obtained from fresh_list is already open and empty.
+        if had_host {
+            host.reset();
+        }
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -1765,16 +1790,19 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+        let count = count.min(crate::draw::MAX_TARGETS as u32);
+        let range: [u64; crate::draw::MAX_TARGETS];
+        let handles = if one_range != 0 && count != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            range = std::array::from_fn(|i| first.wrapping_add(128 * i as u64));
+            &range[..count as usize]
         } else {
-            items(handles, count).to_vec()
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2384,6 +2412,37 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_submitted_list_gets_a_new_host_list_only_on_reset() {
+        let Some(_) = crate::host::host() else { return };
+        let null = std::ptr::null();
+        let mut list = boxed(0, null, false);
+        let this: This = std::ptr::from_mut(list.as_mut()).cast_const().cast();
+        assert!(list.host.is_some());
+        assert_eq!(close(this), S_OK);
+
+        let (submitted, order) = detach(&[this, this]);
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(order, [0, 0]);
+        assert!(list.host.is_none());
+        assert!(detach(&[this]).0.is_empty(), "no new recording to detach");
+
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert!(list.host.is_some());
+        assert_eq!(close(this), S_OK);
+        let parts = detach_parts(&[this]);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].1.len(), 1);
+        assert_eq!(parts[0].2, [0]);
+        assert!(list.host.is_none());
+        // Both detached host lists can stay alive alongside a new recording.
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert_eq!(close(this), S_OK);
+        drop((submitted, parts));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

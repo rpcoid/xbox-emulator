@@ -388,16 +388,14 @@ pub(crate) struct State {
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
-    /// whether a topology was set, the render target and depth handles, the
+    /// whether a topology was set, the render target and depth views, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
-    target_handles: Vec<u64>,
-    depth_handle: u64,
-    targets_set: bool,
+    bound_targets: Option<BoundTargets>,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
-    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
+    host_targets: Option<(Few<TargetKey, MAX_TARGETS>, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
@@ -1014,6 +1012,29 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+pub(crate) const MAX_TARGETS: usize = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize;
+
+/// CPU descriptor slots can be rewritten once the call that reads them
+/// returns. Keep the view descriptions for any continuation of this list.
+#[derive(Clone, Copy)]
+struct BoundTargets {
+    colors: [Option<crate::descriptor::RtvRecord>; MAX_TARGETS],
+    depth: Option<crate::descriptor::RtvRecord>,
+}
+
+impl BoundTargets {
+    fn read(handles: &[u64], depth: u64) -> Self {
+        let mut colors = [None; MAX_TARGETS];
+        for (slot, &handle) in colors.iter_mut().zip(handles) {
+            *slot = crate::descriptor::rtv_record(handle);
+            if slot.is_none() {
+                once!(handle = format_args!("{handle:#x}"), "render target without a recorded view");
+            }
+        }
+        Self { colors, depth: crate::descriptor::dsv_record(depth) }
+    }
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
@@ -1117,24 +1138,19 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let targets = BoundTargets::read(handles, depth);
+        self.bound_targets = Some(targets);
+        self.bind_targets(list, targets);
+    }
+
+    fn bind_targets(&mut self, list: &HostList, targets: BoundTargets) {
         let Some(host) = crate::host::host() else {
             return;
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
-        self.depth_handle = depth;
-        self.targets_set = true;
         self.targets.clear();
-        let mut views = Vec::with_capacity(handles.len());
-        let mut keys = Vec::with_capacity(handles.len());
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
-                once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target without a recorded view"
-                );
-                continue;
-            };
+        let mut views: Few<_, MAX_TARGETS> = Few::default();
+        let mut keys: Few<_, MAX_TARGETS> = Few::default();
+        for record in targets.colors.into_iter().flatten() {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -1159,7 +1175,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let dsv = targets.depth.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
@@ -1170,15 +1186,18 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        let depth_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
-            && self.host_targets.as_ref() == Some(&now)
+            && self.host_targets.as_ref().is_some_and(|(colors, depth)| colors[..] == keys[..] && *depth == depth_key)
         {
             return;
         }
-        self.host_targets = Some(now);
-        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        self.host_targets = Some((keys, depth_key));
+        let mut rtvs: Few<_, MAX_TARGETS> = Few::default();
+        for (texture, desc) in views.iter() {
+            rtvs.push(host.rtv(*texture, desc.as_ref()));
+        }
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -1246,9 +1265,6 @@ impl State {
     /// draw anyway. The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
-    /// shortcut: the render target views are made again from the handles'
-    /// descriptors as they are now, not as they were when the title set
-    /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -1258,9 +1274,8 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
-        if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+        if let Some(targets) = self.bound_targets {
+            self.bind_targets(list, targets);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
@@ -4708,7 +4723,33 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{BoundTargets, staging_budget_per_frame};
+
+    #[test]
+    fn bound_views_survive_rewrites_of_their_cpu_descriptor_slots() {
+        use crate::descriptor::{create_dsv, create_rtv};
+        let null = std::ptr::null();
+        let mut color_slot = [0u64; 16];
+        let mut depth_slot = [0u64; 16];
+        let color = color_slot.as_mut_ptr() as u64;
+        let depth = depth_slot.as_mut_ptr() as u64;
+        let first = [28, 4, 1, 0, 0, 0];
+        let second = [28, 4, 2, 0, 0, 0];
+        let dsv_first = [40, 3, 0, 1, 0, 0];
+        let dsv_second = [40, 3, 0, 2, 0, 0];
+        create_rtv(null, null, &first, color);
+        create_dsv(null, null, &dsv_first, depth);
+        let snapshot = BoundTargets::read(&[color], depth);
+
+        create_rtv(null, null, &second, color);
+        create_dsv(null, null, &dsv_second, depth);
+        let changed = BoundTargets::read(&[color], depth);
+        assert_eq!(snapshot.colors[0].unwrap().key().1[1..], first);
+        assert_eq!(snapshot.depth.unwrap().key().1[1..], dsv_first);
+        assert_eq!(changed.colors[0].unwrap().key().1[1..], second);
+        assert_eq!(changed.depth.unwrap().key().1[1..], dsv_second);
+        assert!(snapshot.colors[1..].iter().all(Option::is_none));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

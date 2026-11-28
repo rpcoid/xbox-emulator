@@ -39,15 +39,22 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         // image_sample_l and image_sample_lz: the level is given directly.
         (0x24, 0.0, 2.0, 2.0),
         (0x27, 0.0, 0.0, 0.0),
+        // Compute's implicit level fallback still respects the clamp.
+        (0x21, 0.0, 3.0, 3.0),
+        (0x26, 1.0, 3.0, 3.0),
+        (0x26, 4.0, 2.0, 4.0),
     ];
-    for (i, &(op, footprint, lod, _)) in cases.iter().enumerate() {
-        let delta = footprint / SIZE as f32;
+    for (i, &(op, footprint_or_bias, lod, _)) in cases.iter().enumerate() {
         let mut addr = Vec::new();
-        if op == 0x22 || op == 0x23 {
+        if matches!(op, 0x22 | 0x23) {
+            let delta = footprint_or_bias / SIZE as f32;
             addr.extend([delta, 0.0, 0.0, delta]); // derivatives along the face
         }
+        if op == 0x26 {
+            addr.push(footprint_or_bias);
+        }
         addr.extend([1.5f32, 1.5, 0.0]); // positive X face, center
-        if op == 0x23 || op == 0x24 {
+        if matches!(op, 0x21 | 0x23 | 0x24 | 0x26) {
             addr.push(lod);
         }
         for (reg, value) in addr.iter().enumerate() {

@@ -140,12 +140,21 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// The free range and its first aligned place for `len` bytes.
+    fn fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    /// The lowest place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let fit = self.fit(len, align)?;
+        Some(self.take_fit(len, fit))
+    }
+
+    fn take_fit(&mut self, len: u64, (start, size, at): (u64, u64, u64)) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -153,7 +162,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -246,11 +255,22 @@ impl<B: Clone> Pool<B> {
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // Find the oldest fitting block (lowest index breaks ties).
+            // Do not allocate and sort a candidate list under the pool lock.
+            let mut oldest = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && !block.free.0.is_empty()
+                    && !ripe.is(block)
+                    && oldest.is_none_or(|(made, _, _)| block.made < made)
+                    && let Some(fit) = block.free.fit(len, align)
+                {
+                    oldest = Some((block.made, i, fit));
+                }
+            }
+            if let Some((_, i, fit)) = oldest {
+                found = Some((i, self.blocks[i].as_mut()?.free.take_fit(len, fit)));
+            }
         }
         let (i, start) = match found {
             Some(found) => found,
@@ -823,6 +843,22 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    #[test]
+    fn fallback_skips_full_blocks_and_chooses_the_oldest_fit() {
+        let mut pool = Pool::new(SPARE_KEPT);
+        pool.add(0, 8);
+        let full = pool.add(1, 5);
+        pool.blocks[full].as_mut().unwrap().free.take(BLOCK, 1).unwrap();
+        pool.add(2, 6);
+        pool.add(3, 6);
+        let ripe = Ripe { started: 9, finished: 4, ahead: 1 };
+        let make = || panic!("there is space in the pool");
+        let (piece, memory, _) = pool.take_ripe(BLOCK, 65536, 0, ripe, make).unwrap();
+        assert_eq!((piece.block, piece.start, memory), (2, 0, 2));
+        let (piece, memory, _) = pool.take_ripe(BLOCK, 65536, 0, ripe, make).unwrap();
+        assert_eq!((piece.block, piece.start, memory), (3, 0, 3));
     }
 
     #[test]

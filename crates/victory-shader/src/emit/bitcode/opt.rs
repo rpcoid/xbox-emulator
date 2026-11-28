@@ -533,9 +533,23 @@ impl Module {
                     ) => Some(a),
                     (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
                     (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
+                    (Bin::URem, _, Some(1)) => Some(self.k(ty, bits, 0)),
                     (Bin::Mul, Some(1), _) => Some(b),
                     (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
+                    (Bin::UDiv | Bin::URem, _, Some(d)) if d.is_power_of_two() => {
+                        // For an unsigned value, dividing by 2^k discards
+                        // the low k bits; the remainder is those bits.
+                        let (op, k) = if op == Bin::UDiv {
+                            (Bin::LShr, u64::from(d.trailing_zeros()))
+                        } else {
+                            (Bin::And, d - 1)
+                        };
+                        let k = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(op, a, k);
+                        *changed = true;
+                        None
+                    }
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
@@ -1349,6 +1363,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unsigned_power_of_two_division_and_remainder_use_bit_operations() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        // Keep the dividend unknown; this is strength reduction, not
+        // evaluation of an expression with two constants.
+        let one = m.i32(1);
+        let x = m.call(b, reads, vec![one, one]);
+        let high = m.i32(0x8000_0000);
+        let eight = m.i32(8);
+        let seven = m.i32(7);
+        let quotient = m.bin(b, Bin::UDiv, x, high);
+        let remainder = m.bin(b, Bin::URem, x, eight);
+        let other = m.bin(b, Bin::UDiv, x, seven);
+        let zero = m.i32(0);
+        let by_zero = m.bin(b, Bin::URem, x, zero);
+        m.call(b, writes, vec![quotient, remainder]);
+        m.call(b, writes, vec![other, by_zero]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+
+        let check = |v, op, constant| {
+            let V::Inst(i) = v else { panic!("expected a binary instruction") };
+            assert!(matches!(m.insts[i as usize].op, Op::Bin(actual, a, k)
+                if actual == op && a == x && m.int_k(k) == Some((32, constant))));
+        };
+        assert_eq!(stores(&m, b), [vec![quotient, remainder], vec![other, by_zero]]);
+        check(quotient, Bin::LShr, 31);
+        check(remainder, Bin::And, 7);
+        check(other, Bin::UDiv, 7);
+        check(by_zero, Bin::URem, 0);
+        m.write();
     }
 
     #[test]

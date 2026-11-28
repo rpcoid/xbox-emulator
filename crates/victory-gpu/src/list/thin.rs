@@ -740,7 +740,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                let hr = super::reset(list, allocator, w[0] as This);
+                if hr != S_OK {
+                    crate::host::fail(format_args!("could not reset the host command list ({hr:#x})"));
+                }
             }
             CLOSE => {
                 super::close(list);

@@ -11907,13 +11907,14 @@ impl<'a> Lower<'a> {
                 // incompatible with the shader stage": 730 compute programs,
                 // among them the G-buffer resolves and the sky), and what a
                 // driver does with it is its own affair.
-                // shortcut: such a sample reads level 0 (a bias: that
-                // level). The console takes derivatives from neighbouring
-                // lanes there; compute them from the lanes if a resolve
-                // shows the wrong mip.
+                // shortcut: use level 0 (or the bias), then apply the
+                // instruction's minimum LOD. This still approximates the
+                // derivatives the console takes from neighbouring lanes.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
+                    let lod = self.s.m.f32(0);
+                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
+                    args.push(lod);
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
@@ -11958,8 +11959,8 @@ impl<'a> Lower<'a> {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
                     } else {
-                        // As above: the bias is the level.
-                        args.push(bias);
+                        let lod = if has_cl { self.binary(35, bias, clamp) } else { bias };
+                        args.push(lod);
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }

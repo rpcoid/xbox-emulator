@@ -557,6 +557,7 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        crate::list::trim_idle_lists();
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
