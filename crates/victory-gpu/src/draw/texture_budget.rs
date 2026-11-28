@@ -50,9 +50,22 @@ impl Drop for Pass<'_> {
     }
 }
 
+/// Express a retry deadline in title frames, using the measured frame period.
+pub(super) fn retry_frames(ms: u64, frame_ms: u64) -> u64 {
+    (ms / frame_ms.max(1)).clamp(1, 256)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_retry_backoff_tracks_slow_title_frames() {
+        assert_eq!(retry_frames(4000, 100), 40);
+        assert_eq!(retry_frames(4000, 300), 13);
+        assert_eq!(retry_frames(4000, 1), 256);
+        assert_eq!(retry_frames(100, 300), 1);
+    }
 
     #[test]
     fn ordinary_passes_share_time_and_do_not_wait_on_each_other() {

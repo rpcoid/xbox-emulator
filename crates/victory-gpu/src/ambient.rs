@@ -29,6 +29,8 @@
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
+//! `VICTORY_AMBIENT_PROBE_LIMIT=<1..4>` limits the light retained from the
+//! title's probes in estimate mode: 4 by default, 1 uses the estimate alone.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -100,6 +102,22 @@ fn set() -> Set {
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     set() != Set::Off && !crate::pipeline::builder_runs()
+}
+
+/// Maximum contribution from the title's resolve relative to the estimate.
+fn probe_limit() -> f32 {
+    static LIMIT: OnceLock<f32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = std::env::var("VICTORY_AMBIENT_PROBE_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (1.0..=4.0).contains(v))
+            .unwrap_or(4.0);
+        if limit < 4.0 {
+            tracing::info!(limit, "limiting retained indirect light from title probes (VICTORY_AMBIENT_PROBE_LIMIT)");
+        }
+        limit
+    })
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -415,7 +433,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 written = max(was, found);
+    // At 1, even a differently tinted old probe cannot add to the estimate.
+    float3 written = most == 1.0 ? found : max(was, found);
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
@@ -570,7 +589,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = probe_limit().to_bits();
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();

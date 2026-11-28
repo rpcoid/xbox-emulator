@@ -597,8 +597,18 @@ fn heap_spread() -> bool {
 
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+struct HeapRanges<T> {
+    slots: Vec<Option<(T, u64, u64)>>,
+    // One bit per occupied slot. Walking the masks skips empty slots without
+    // touching the larger range records, while keeping the same slot order.
+    occupied: Vec<u64>,
+}
+
+impl<T> Default for HeapRanges<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), occupied: Vec::new() }
+    }
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -612,6 +622,7 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
@@ -619,32 +630,62 @@ pub(crate) struct BufferSweep {
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
-    }
-}
-
 impl<T> HeapRanges<T> {
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
         let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
-            return;
+        if slot >= self.slots.len() {
+            if range.is_none() {
+                return;
+            }
+            self.slots.resize_with(slot + 1, || None);
+            self.occupied.resize(slot / 64 + 1, 0);
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        let bit = 1 << (slot % 64);
+        let mask = &mut self.occupied[slot / 64];
+        if range.is_some() {
+            *mask |= bit;
+        } else {
+            *mask &= !bit;
         }
-        self.0[slot] = range;
+        self.slots[slot] = range;
     }
 
-    /// Forgets the slots of one of `parts` parts
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.occupied.clear();
+    }
+
+    /// Forgets this round's share of occupied slots
     /// (`HostHeap::buffer_slots_of`).
-    fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+    fn forget_part(&mut self, part: u32) {
+        // Each 64-slot word starts with the same part.
+        const { assert!(64u64.is_multiple_of(HEAP_ROUND)) };
+        let part_mask = (u64::MAX / ((1 << HEAP_ROUND) - 1)) << part;
+        for (mask, slots) in self.occupied.iter_mut().zip(self.slots.chunks_mut(64)) {
+            let mut forgotten = *mask & part_mask;
+            *mask &= !part_mask;
+            while forgotten != 0 {
+                slots[forgotten.trailing_zeros() as usize] = None;
+                forgotten &= forgotten - 1;
+            }
+        }
     }
 
-    fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+    fn for_each_range<'a>(&'a self, mut visit: impl FnMut(&'a (T, u64, u64))) {
+        for (mut mask, slots) in self.occupied.iter().copied().zip(self.slots.chunks(64)) {
+            if mask == u64::MAX {
+                // Dense groups can use the same linear walk as before.
+                slots.iter().flatten().for_each(&mut visit);
+            } else {
+                while mask != 0 {
+                    let slot = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if let Some(range) = &slots[slot] {
+                        visit(range);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -652,30 +693,53 @@ impl<T> HeapRanges<T> {
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges};
 
+    fn read_ranges<T>(heap: &HeapRanges<T>) -> Vec<&(T, u64, u64)> {
+        let mut result = Vec::new();
+        heap.for_each_range(|range| result.push(range));
+        result
+    }
+
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::default();
         ranges.set(7, None);
-        assert_eq!(ranges.ranges().count(), 0);
+        assert_eq!(read_ranges(&ranges).len(), 0);
         for slot in (0..SLOTS).step_by(3) {
             ranges.set(slot, Some(((), 0, 1)));
         }
         let parts = HEAP_ROUND as u32;
         for pass in 1..=HEAP_ROUND {
             let part = (pass % HEAP_ROUND) as u32;
-            ranges.forget_part(part, parts);
+            ranges.forget_part(part);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
+                assert!(ranges.slots[slot as usize].is_none(), "slot {slot} not forgotten");
                 ranges.set(slot, Some(((), pass, pass)));
             }
-            assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
+            assert_eq!(read_ranges(&ranges).len(), SLOTS.div_ceil(3) as usize);
         }
-        assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
+        assert!(read_ranges(&ranges).into_iter().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
-        assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+        assert_eq!(read_ranges(&ranges).len(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    #[test]
+    fn sparse_slots_survive_replacement_forgetting_and_a_full_rescan() {
+        let mut ranges = HeapRanges::default();
+        ranges.set(129, Some((129, 0, 1)));
+        ranges.set(0, Some((0, 0, 1)));
+        ranges.set(64, Some((64, 0, 1)));
+        ranges.set(63, Some((63, 0, 1)));
+        ranges.set(63, None);
+        ranges.set(64, Some((640, 0, 1)));
+        assert_eq!(read_ranges(&ranges).into_iter().map(|r| r.0).collect::<Vec<_>>(), [0, 640, 129]);
+        ranges.forget_part(0);
+        assert_eq!(read_ranges(&ranges).into_iter().map(|r| r.0).collect::<Vec<_>>(), [129]);
+        ranges.clear();
+        ranges.set(128, Some((128, 0, 1)));
+        assert_eq!(read_ranges(&ranges).into_iter().map(|r| r.0).collect::<Vec<_>>(), [128]);
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -687,7 +751,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -714,7 +778,15 @@ mod heap_range_tests {
         println!(
             "{:.2} ms from the table, {:.2} ms by slot",
             best(&mut || join::<std::hash::RandomState>(&mut table.values())),
-            best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
+            best(&mut || {
+                let mut spans = crate::host::ByCopy::default();
+                slots.for_each_range(|(copy, from, to)| {
+                    let span = spans.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| (copy.clone(), *from, *to));
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(*to);
+                });
+                spans.len()
+            }),
         );
     }
 }
@@ -869,12 +941,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        let part = (*passes % HEAP_ROUND) as u32;
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed);
         slots
@@ -954,13 +1026,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
+    ranges.for_each_range(|(shadow, from, to)| {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
-    }
+    });
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -2264,8 +2336,8 @@ impl State {
     /// something reads them) and uploaded, as a table read would do, for
     /// shaders that pick them by a computed index. Within a budget of bytes
     /// per frame and in all; the rest waits for later lists and frames.
-    /// The most recently written slots first (`TextureQueue::due`); slots
-    /// draws read through tables are not in the queue.
+    /// Retry and newly written slots take turns; slots draws read through
+    /// tables are not in the queue.
     /// shortcut: uploaded once, and again only when the title rewrites the
     /// slot. A placed texture not all mapped yet is uploaded with what is
     /// there and looked at again (1, 2, 4, ... frames later, at most about
@@ -2383,21 +2455,17 @@ impl State {
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
         Self::card_accounting(heap, host, frame, room);
-        // The frames in about four seconds, between 16 and 256: how long a
-        // slot with nothing to upload waits at most for its next look. In
-        // frames alone it was 120: four minutes at the opening cutscene's
-        // half a frame per second, while the title streams by the clock.
-        // (About a second before the runtime told of the memory it maps:
-        // the looks are now only for what that does not tell.)
-        static PASSED: AtomicU64 = AtomicU64::new(0);
+        // Retry by the title's frame period, not by gaps between passes:
+        // an early pass and a regular pass can run in the same frame.
         let now = crate::host::now_ms();
-        let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
-        // (`took` is since the last pass, of any heap and list: several a
-        // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
-        // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
-            None => (4000 / took).clamp(16, 256),
+            Some(ms) => texture_budget::retry_frames(ms, frame_ms(frame, now)),
+            None => {
+                // VICTORY_TEXTURE_LOOK_MS=0 restores the old pass-based policy.
+                static PASSED: AtomicU64 = AtomicU64::new(0);
+                let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+                (4000 / took).clamp(16, 256)
+            }
         };
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -4702,18 +4770,18 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-/// The longest wait, in milliseconds, between two looks at a texture slot
-/// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset: about
-/// four seconds counted in passes, as before). The looks back off 1, 2, 4,
-/// ... frames up to it. Measured (run light-22, `crate::texlate`): from
-/// the last look that found a slot's memory away to its upload, half under
-/// 0.5 s but nine in ten under 32 s: the memory had come long before.
+/// Target maximum interval between retries of a texture whose memory is
+/// missing, expressed in milliseconds of recent title frames. The check
+/// remains subject to queue and frame budgets. VICTORY_TEXTURE_LOOK_MS
+/// defaults to 4000; zero restores the original pass-based estimate.
 fn look_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS").ok()?.trim().parse::<u64>().ok().filter(|&ms| ms > 0)?;
-        tracing::info!(ms, "texture slots waiting for their memory are looked at at least this often (VICTORY_TEXTURE_LOOK_MS)");
-        Some(ms)
+        let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(4000);
+        (ms != 0).then_some(ms)
     })
 }
 

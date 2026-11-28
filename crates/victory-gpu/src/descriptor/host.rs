@@ -127,6 +127,9 @@ impl Made {
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// First slot and number of populated views for title memory by address.
+    /// Owned by the heap so a new heap can never inherit a destroyed one's run.
+    pub(crate) memory_views: Mutex<Option<(u32, u32)>>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
@@ -929,6 +932,19 @@ fn join(ranges: &mut Vec<(u64, u64)>) {
     });
 }
 
+/// Collapse repeated writes starting at the same address. The longest
+/// range finds every slot the shorter ones would find.
+fn join_same_start(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, previous| {
+        if next.0 != previous.0 {
+            return false;
+        }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+}
+
 /// Frames for which a slot a draw read through a table counts as a table's
 /// slot ([`HostHeap::tabled`]).
 const TABLED_FRAMES: u64 = 240;
@@ -1095,15 +1111,10 @@ impl TextureQueue {
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
-    /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
-    ///   25,000-40,000 while the textures of the shot on screen waited
-    ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    /// the order to serve them: alternate retries with new writes, starting
+    /// with a retry. Within each group alternate newest and oldest writes.
+    /// This gives textures for the current shot a turn even when earlier
+    /// textures are still waiting for their memory.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         Self::in_order(self.scan(frame, max != 0).0, max)
@@ -1133,38 +1144,40 @@ impl TextureQueue {
     /// Keep only the entries that can be returned, in the same order as a
     /// full sort. Streaming can leave tens of thousands of slots due.
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        if max < again.len() {
-            again.select_nth_unstable_by(max, newest_first);
-            again.truncate(max);
-        }
-        again.sort_unstable_by(newest_first);
-        let count = (max - again.len()).min(fresh.len());
-        let mut order = Vec::with_capacity(again.len() + count);
-        order.extend(again.into_iter().map(|(_, index, write)| (index, write)));
-        if count == 0 {
-            return order;
-        }
-        let (new_count, old_count) = (count.div_ceil(2), count / 2);
-        let old_start = fresh.len() - old_count;
-        if count < fresh.len() {
-            fresh.select_nth_unstable_by(new_count, newest_first);
-            if old_count != 0 {
-                fresh[new_count..].select_nth_unstable_by(old_start - new_count, newest_first);
-            }
-            fresh[..new_count].sort_unstable_by(newest_first);
-            fresh[old_start..].sort_unstable_by(newest_first);
-        } else {
-            fresh.sort_unstable_by(newest_first);
-        }
-        let (new, old) = (&fresh[..new_count], &fresh[old_start..]);
-        for (i, &(_, slot, write)) in new.iter().enumerate() {
-            order.push((slot, write));
-            if let Some(&(_, slot, write)) = old.iter().rev().nth(i) {
-                order.push((slot, write));
-            }
+        let count = max.min(again.len() + fresh.len());
+        let retries = count.div_ceil(2).clamp(count.saturating_sub(fresh.len()), again.len());
+        let mut again = Self::order_ends(&mut again, retries);
+        let mut fresh = Self::order_ends(&mut fresh, count - retries);
+        let mut order = Vec::with_capacity(count);
+        while order.len() < count {
+            order.extend(again.next());
+            order.extend(fresh.next());
         }
         order
+    }
+
+    fn order_ends(due: &mut [(u64, u32, u64)], count: usize) -> impl Iterator<Item = (u32, u64)> {
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        let (new_count, old_count) = (count.div_ceil(2), count / 2);
+        let old_start = due.len() - old_count;
+        if count == due.len() {
+            due.sort_unstable_by(newest_first);
+        } else if count != 0 {
+            due.select_nth_unstable_by(new_count, newest_first);
+            if old_count != 0 {
+                due[new_count..].select_nth_unstable_by(old_start - new_count, newest_first);
+            }
+            due[..new_count].sort_unstable_by(newest_first);
+            due[old_start..].sort_unstable_by(newest_first);
+        }
+        let mut new = due[..new_count].iter();
+        let mut old = due[old_start..].iter().rev();
+        let mut newest = true;
+        std::iter::from_fn(move || {
+            let next = if newest { new.next() } else { old.next() };
+            newest = !newest;
+            next.map(|&(_, slot, write)| (slot, write))
+        })
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -1749,6 +1762,7 @@ impl HostHeap {
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            memory_views: Mutex::default(),
             heap,
             cpu,
             step,
@@ -2116,10 +2130,13 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
+        // Merge only identical starts: slots_holding treats a write at a
+        // texture boundary differently from a write inside its neighbour.
+        join_same_start(&mut ranges);
         self.slots_written_under(&ranges, frame, crate::watch::page_writes() & 2 != 0)[2]
     }
 
@@ -4127,7 +4144,7 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn view_format(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> Option<DXGI_FORMAT> {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -4147,7 +4164,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
             flags = d.Flags.0,
             "view the host does not allow"
         );
-        return false;
+        return None;
     }
     // Every family has more than one format, its typeless one first.
     let typeless = family(own) == own && family(own + 1) == own;
@@ -4161,7 +4178,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
-        return !typeless;
+        return (!typeless).then_some(d.Format);
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -4169,18 +4186,47 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         if let Some(format) = format {
             *format = d.Format;
         }
-        return true;
+        return Some(d.Format);
     }
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
+        return None;
+    }
+    let chosen = if typeless { DXGI_FORMAT(view as i32) } else { d.Format };
+    if let Some(format) = format {
+        *format = chosen;
+    }
+    Some(chosen)
+}
+
+/// Whether the host can create a typed UAV in this texture format. The
+/// renderer has one host device for its lifetime; cache successful queries
+/// by format. A failed query also refuses the view, but can be retried.
+fn texture_uav_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    const REFUSED: u8 = 1;
+    const SUPPORTED: u8 = 2;
+    static FORMATS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let cached = FORMATS.get(format.0 as usize);
+    match cached.map(|known| known.load(Relaxed)) {
+        Some(REFUSED) => return false,
+        Some(SUPPORTED) => return true,
+        _ => {}
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: a format query with writable storage of the required size.
+    if unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    }
+    .is_err()
+    {
         return false;
     }
-    if let Some(format) = format
-        && !typeless
-    {
-        *format = d.Format;
+    let supported = support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+    if let Some(known) = cached {
+        known.store(if supported { SUPPORTED } else { REFUSED }, Relaxed);
     }
-    true
+    supported
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -4389,9 +4435,7 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
-                    return None;
-                }
+                view_format(texture, desc.as_mut().map(|d| &mut d.Format), false)?;
                 // Levels on demand (`crate::tiles`): a texture made level by
                 // level is shown from the first level that is the title's
                 // and has memory, if the title's view starts before it (a
@@ -4490,7 +4534,9 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            let format = view_format(texture, desc.as_mut().map(|d| &mut d.Format), true)?;
+            if !texture_uav_supported(device, format) {
+                once!(format = format.0, "texture UAV format not supported by the host");
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5120,6 +5166,13 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_host_accepts_a_typed_r32_uav_but_not_a_block_compressed_uav() {
+        let Some(host) = host() else { return };
+        assert!(texture_uav_supported(&host.device, DXGI_FORMAT_R32_UINT));
+        assert!(!texture_uav_supported(&host.device, DXGI_FORMAT_BC1_UNORM));
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
@@ -5621,44 +5674,49 @@ mod tests {
 
     #[test]
     fn limiting_the_texture_queue_keeps_the_full_order_prefix() {
-        let mut q = TextureQueue::default();
-        for i in 0..257u32 {
-            let slot = (i * 17) % 257;
-            q.written(slot, u64::from(i) / 3, 0, false);
-            if i % 5 == 0 {
-                q.partly(slot, q.writes, 40, 1024);
-            }
-        }
-        for frame in [39, 40, 90] {
-            // Model the priority independently from known write order.
-            let mut again = Vec::new();
-            let mut fresh = std::collections::VecDeque::new();
+        for mostly_retries in [false, true] {
+            let retry = |i: u32| i.is_multiple_of(5) != mostly_retries;
+            let mut q = TextureQueue::default();
             for i in 0..257u32 {
-                let entry = ((i * 17) % 257, u64::from(i) + 1);
-                if i % 5 == 0 {
-                    if frame >= 40 {
-                        again.insert(0, entry);
-                    }
-                } else {
-                    fresh.push_front(entry);
+                let slot = (i * 17) % 257;
+                q.written(slot, u64::from(i) / 3, 0, false);
+                if retry(i) {
+                    q.partly(slot, q.writes, 40, 1024);
                 }
             }
-            let mut expected = again;
-            while let Some(new) = fresh.pop_front() {
-                expected.push(new);
-                expected.extend(fresh.pop_back());
-            }
-            for cap in [0, 1, 2, 37, 52, 53, 119, 256, 257, 300] {
-                assert_eq!(q.due(frame, cap), expected[..cap.min(expected.len())]);
+            for frame in [39, 40, 90] {
+                // Model the priority independently from known write order.
+                let mut again = std::collections::VecDeque::new();
+                let mut fresh = std::collections::VecDeque::new();
+                for i in 0..257u32 {
+                    let entry = ((i * 17) % 257, u64::from(i) + 1);
+                    if retry(i) {
+                        if frame >= 40 {
+                            again.push_front(entry);
+                        }
+                    } else {
+                        fresh.push_front(entry);
+                    }
+                }
+                let mut expected = Vec::new();
+                while !again.is_empty() || !fresh.is_empty() {
+                    expected.extend(again.pop_front());
+                    expected.extend(fresh.pop_front());
+                    expected.extend(again.pop_back());
+                    expected.extend(fresh.pop_back());
+                }
+                for cap in [0, 1, 2, 37, 52, 53, 119, 256, 257, 300] {
+                    assert_eq!(q.due(frame, cap), expected[..cap.min(expected.len())]);
+                }
             }
         }
     }
 
-    /// The queue serves slots looked at before first, then alternates
-    /// between its newest and oldest writes. A retry backs off, and a
+    /// The queue alternates between retries and fresh writes, serving
+    /// both newer and older slots. A retry backs off, and a
     /// later write invalidates the result of work on the previous write.
     #[test]
-    fn the_texture_queue_serves_the_newest_writes_first() {
+    fn the_texture_queue_interleaves_retries_and_fresh_writes() {
         let mut q = TextureQueue::default();
         // Slots 10..18 written in frames 1..9, slot 5 last.
         for i in 0..8u32 {
@@ -5668,7 +5726,7 @@ mod tests {
         let order: Vec<u32> = q.due(9, 100).into_iter().map(|d| d.0).collect();
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
-        assert_eq!(q.due(9, 2).len(), 2);
+        assert_eq!(q.due(9, 2), [(5, 9), (10, 1)]);
         assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
@@ -5678,8 +5736,7 @@ mod tests {
             q.later(17, w17, frame, 4);
             assert!(!q.due(frame + wait - 1, 100).iter().any(|d| d.0 == 17));
             frame += wait;
-            // Due again, and ahead of every slot never looked at.
-            assert_eq!(q.due(frame, 100)[0].0, 17);
+            assert_eq!(q.due(frame, 2), [(17, w17), (5, 9)]);
         }
         assert_eq!(q.census(9)[2], 1);
         q.done(17, w17);
@@ -5856,6 +5913,25 @@ mod tests {
         assert_eq!(spans.slots_holding(at + 0x20000, at + 0x21000), [3]);
         assert_eq!(spans.slots_holding(at + 0x32000, at + 0x33000), [] as [u32; 0]);
         assert_eq!(spans.slots_holding(at + 0x2000, at + 0x2000), [] as [u32; 0]);
+    }
+
+    #[test]
+    fn repeated_page_writes_keep_the_same_texture_hits() {
+        let mut spans = Spans::default();
+        assert!(spans.note(1, 0x1000, 0x8000, true).is_empty());
+        assert!(spans.note(2, 0x3000, 0xa000, true).is_empty());
+        assert!(spans.note(3, 0x5000, 0xc000, true).is_empty());
+
+        let mut writes = vec![(0x3000, 0x4000), (0x7000, 0x8000), (0x3000, 0x6000), (0x3000, 0x4000)];
+        let hits = |writes: &[(u64, u64)]| {
+            writes.iter().flat_map(|&(start, end)| spans.slots_holding(start, end))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = hits(&writes);
+        join_same_start(&mut writes);
+        assert_eq!(writes, [(0x3000, 0x6000), (0x7000, 0x8000)]);
+        assert_eq!(before.into_iter().collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(hits(&writes).into_iter().collect::<Vec<_>>(), [2, 3]);
     }
 
     /// A write behind the guards' back under a placed texture: a slot
