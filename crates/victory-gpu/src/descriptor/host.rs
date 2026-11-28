@@ -1216,9 +1216,9 @@ impl TextureQueue {
         }
     }
 
-    /// Staging could not grow for this slot. Keep its mapped bytes and
+    /// An allocation could not be made for this slot. Keep its mapped bytes and
     /// priority, but do not spend another pass in this frame on it.
-    fn defer_staging(&mut self, index: u32, write: u64, frame: u64) {
+    fn defer_upload(&mut self, index: u32, write: u64, frame: u64) {
         if let Some(w) = self.same(index, write) {
             w.due = w.due.max(frame.saturating_add(1));
         }
@@ -2066,10 +2066,10 @@ impl HostHeap {
         textures.later(index, write, frame, most);
     }
 
-    /// See [`TextureQueue::defer_staging`].
-    pub(crate) fn texture_slot_defer_staging(&self, index: u32, write: u64, frame: u64) {
+    /// See [`TextureQueue::defer_upload`].
+    pub(crate) fn texture_slot_defer_upload(&self, index: u32, write: u64, frame: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.defer_staging(index, write, frame);
+        textures.defer_upload(index, write, frame);
     }
 
     /// See [`TextureQueue::hold`].
@@ -3457,12 +3457,15 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // A retryable allocation failure must not cache a null view
+            // against this generation. The title may never rewrite it.
+            let built = if later || (kept.is_none() && retryable_texture(&view)) { 0 } else { key };
+            self.made.set(index, built);
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -3471,7 +3474,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, built);
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -5022,6 +5025,20 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// Look up an existing texture without creating or changing it.
+fn retryable_texture(view: &View) -> bool {
+    let resource = match view {
+        View::Shader(resource, _) => *resource as crate::object::This,
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let Some(known) = crate::resource::placed_known(address, resource) else { return false };
+            known
+        }
+        _ => return false,
+    };
+    crate::resource::host_retryable(resource)
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -5818,7 +5835,7 @@ mod tests {
     }
 
     #[test]
-    fn a_staging_deferral_leaves_other_slots_due_and_keeps_the_partial_upload() {
+    fn an_allocation_deferral_leaves_other_slots_due_and_keeps_the_partial_upload() {
         let mut q = TextureQueue::default();
         q.written(1, 1, 0, false);
         let deferred = q.writes;
@@ -5827,7 +5844,7 @@ mod tests {
         let ready = q.writes;
         assert_eq!(q.due(100, 1), [(1, deferred)]);
 
-        q.defer_staging(1, deferred, 100);
+        q.defer_upload(1, deferred, 100);
         assert_eq!(q.due(100, 1), [(2, ready)]);
         q.done(2, ready);
         assert_eq!(q.due(101, 1), [(1, deferred)]);
@@ -5836,7 +5853,7 @@ mod tests {
         assert_eq!(q.room(100), 0, "available VRAM does not clear a staging deferral");
 
         q.written(1, 101, 101, false);
-        q.defer_staging(1, deferred, 101);
+        q.defer_upload(1, deferred, 101);
         assert_eq!(q.due(101, 1), [(1, q.writes)], "an older attempt cannot defer a new write");
     }
 

@@ -496,7 +496,7 @@ fn twin_texture(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
+    // SAFETY: the description has the host layout, as in `host_texture_as`;
     // the out pointer is ours.
     let made = unsafe {
         host.device.CreateCommittedResource(
@@ -1226,8 +1226,12 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
-    /// The host refused to make it: not tried again.
+    /// The host returned a permanent failure: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// A retryable failure occurred; no allocation attempts before this time.
+    /// Kept after a successful retry so a failed descriptor creation racing
+    /// with recovery cannot cache its null view.
+    retry_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1606,6 +1610,25 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Whether a failed texture view should be retried rather than cached as null.
+#[cfg(windows)]
+pub(crate) fn host_retryable(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.host.retry_at.load(Relaxed) != 0 && !r.host.refused.load(Relaxed)
+}
+
+/// Only retry out-of-memory failures for textures whose contents are in title
+/// memory. Recreating a render target would not restore its missing writes.
+#[cfg(windows)]
+fn retry_texture_at(title_fills: bool, error: windows::core::HRESULT, now: u64) -> Option<u64> {
+    (title_fills && error == windows::Win32::Foundation::E_OUTOFMEMORY)
+        .then(|| now.saturating_add(crate::residency::ALLOCATION_BACKOFF_MS))
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1618,6 +1641,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
+            return None;
+        }
+        let retry = r.host.retry_at.load(Relaxed);
+        if retry != 0 && (crate::host::coarse_ms() < retry || !crate::residency::admit_texture_pass(crate::texture::BAKING.get())) {
             return None;
         }
         let clear = r
@@ -1651,7 +1678,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok() } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1682,14 +1709,24 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+        let texture = match texture.map_or_else(|| host_texture_as(&r.desc.from_level(base), r.host.state, clear, false), Ok) {
+            Ok(texture) => texture,
+            Err(error) => {
+                if let Some(retry) = retry_texture_at(fills(&r.desc), error.code(), crate::host::coarse_ms()) {
+                    r.host.retry_at.store(retry, Relaxed);
+                } else {
+                    r.host.refused.store(true, Relaxed);
+                }
+                return None;
+            }
         };
-        let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
-            return None;
-        };
+        if retry != 0 {
+            static RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let recovered = RECOVERED.fetch_add(1, Relaxed) + 1;
+            if recovered.is_power_of_two() {
+                tracing::info!(recovered, "host texture recovered after an allocation failure");
+            }
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -2509,32 +2546,21 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// A host texture without the console layout and flags. When `reserved`,
+/// its memory is given as tiles level by level (`crate::tiles`).
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
     }
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2601,7 +2627,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Ok(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2636,24 +2662,23 @@ fn host_texture_as(
             )
         }
     };
-    if let Err(e) = &made {
-        crate::residency::allocation_error(e);
+    if let Err(e) = made {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        return Err(e);
     }
+    let texture = texture.ok_or_else(windows::core::Error::empty)?;
     if !reserved
-        && made.is_ok()
-        && let Some(t) = &texture
-        && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
+        && let Err(e) = crate::host::resident(&host.device, &texture).and_then(|()| crate::host::mapped(&host.device))
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
+        crate::residency::allocation_error(&e);
+        return Err(e);
     }
-    if let Some(t) = &texture {
-        crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
-        });
-    }
-    texture
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+    });
+    Ok(texture)
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2793,6 +2818,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3408,6 +3434,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_recreatable_textures_retry_out_of_memory() {
+        use windows::Win32::{Foundation::{E_INVALIDARG, E_OUTOFMEMORY}, Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED};
+
+        assert_eq!(retry_texture_at(true, E_OUTOFMEMORY, 1000), Some(1500));
+        assert_eq!(retry_texture_at(false, E_OUTOFMEMORY, 1000), None);
+        assert_eq!(retry_texture_at(true, E_INVALIDARG, 1000), None);
+        assert_eq!(retry_texture_at(true, DXGI_ERROR_DEVICE_REMOVED, 1000), None);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

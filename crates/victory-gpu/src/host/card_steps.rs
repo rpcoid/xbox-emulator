@@ -241,6 +241,20 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
     touches(ranges, r.0, r.1)
 }
 
+/// Adds a nonempty range to a sorted, coalesced prefix of writes.
+fn join_write(ranges: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    debug_assert!(from < to);
+    let first = ranges.partition_point(|&(_, end)| end < from);
+    let n = ranges[first..].partition_point(|&(start, _)| start <= to);
+    if n == 0 {
+        ranges.insert(first, (from, to));
+    } else {
+        let last = first + n - 1;
+        ranges[first] = (from.min(ranges[first].0), to.max(ranges[last].1));
+        ranges.drain(first + 1..=last);
+    }
+}
+
 /// The steps of `does` (by place) to be done on the card, in order, each
 /// with its level; or why not. All that are asked for, and every copy and
 /// fill that is in the way of one that is done there: it writes what that
@@ -262,6 +276,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut count = 0;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -276,6 +291,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        count += more.len();
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
@@ -291,7 +307,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if count > MOST {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -333,7 +349,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if let Some((_, w)) = reads_writes(d)
                 && w.0 < w.1
             {
-                join_ranges(&mut behind, [w]);
+                join_write(&mut behind, w);
             }
             continue;
         }
@@ -347,6 +363,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    let writes = order.iter().filter(|&&i| matches!(does[i], Does::Copy { len, .. } if len != 0)).count();
+    // Small submissions are cheaper to scan. Use the index when there are
+    // enough writes to make the pairwise checks expensive. Empty steps still
+    // take the original path, including its treatment of empty intervals.
+    if writes >= 48 && order.len() * writes > 32_768
+        && order.iter().all(|&i| matches!(does[i], Does::Copy { len, .. } | Does::Fill { len, .. } if len != 0))
+    {
+        return Ok(indexed_levels(does, &order));
+    }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
@@ -359,23 +384,129 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut consider = |k: usize| {
             let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+            if at >= level
+                && let Some((jr, jw)) = reads_writes(&does[j])
+                && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+            {
                 level = at + 1;
             }
-        }
+        };
         if writes {
+            (0..out.len()).for_each(&mut consider);
             copies.push(out.len());
+        } else {
+            copies.iter().copied().for_each(&mut consider);
         }
         out.push((i, level));
     }
     Ok(out)
+}
+
+/// Greatest level of earlier reads/writes intersecting a range, plus one.
+#[derive(Clone, Copy, Default)]
+struct Levels {
+    whole: u32,
+    max: u32,
+}
+
+struct LevelTree {
+    leaf: usize,
+    nodes: Vec<Levels>,
+}
+
+impl LevelTree {
+    fn new(intervals: usize) -> Self {
+        let leaf = intervals.next_power_of_two();
+        Self { leaf, nodes: vec![Levels::default(); 2 * leaf] }
+    }
+
+    fn update(&mut self, (from, to): (usize, usize), level: u32) {
+        let (mut l, mut r) = (from + self.leaf, to + self.leaf);
+        while l < r {
+            if l & 1 != 0 {
+                self.cover(l, level);
+                l += 1;
+            }
+            if r & 1 != 0 {
+                r -= 1;
+                self.cover(r, level);
+            }
+            l /= 2;
+            r /= 2;
+        }
+    }
+
+    fn cover(&mut self, mut node: usize, level: u32) {
+        self.nodes[node].whole = self.nodes[node].whole.max(level);
+        while node != 0 && self.nodes[node].max < level {
+            self.nodes[node].max = level;
+            node /= 2;
+        }
+    }
+
+    fn latest(&self, (from, to): (usize, usize)) -> u32 {
+        let (mut l, mut r) = (from + self.leaf, to + self.leaf);
+        let mut latest = 0;
+        while l < r {
+            if l & 1 != 0 {
+                latest = latest.max(self.nodes[l].max);
+                l += 1;
+            }
+            if r & 1 != 0 {
+                r -= 1;
+                latest = latest.max(self.nodes[r].max);
+            }
+            l /= 2;
+            r /= 2;
+        }
+        // An interval that straddles either boundary cannot contribute
+        // through a fully contained node. Check whole-node updates along
+        // both boundary paths without including disjoint descendants.
+        for mut node in [from + self.leaf, to - 1 + self.leaf] {
+            loop {
+                latest = latest.max(self.nodes[node].whole);
+                if node == 1 {
+                    break;
+                }
+                node /= 2;
+            }
+        }
+        latest
+    }
+}
+
+/// Same dependency levels as the pairwise scan. Index the half-open
+/// intervals between distinct endpoints: a boundary alone is not a hazard.
+fn indexed_levels(does: &[Does], order: &[usize]) -> Vec<(usize, u32)> {
+    let mut points = Vec::with_capacity(4 * order.len());
+    for &i in order {
+        let ((a, b), (c, d)) = reads_writes(&does[i]).unwrap();
+        points.extend([a, b]);
+        if c < d {
+            points.extend([c, d]);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    let index = |a, b| (points.binary_search(&a).unwrap(), points.binary_search(&b).unwrap());
+    let mut reads = LevelTree::new(points.len() - 1);
+    let mut writes = LevelTree::new(points.len() - 1);
+    let mut out = Vec::with_capacity(order.len());
+    for &i in order {
+        let ((a, b), (c, d)) = reads_writes(&does[i]).unwrap();
+        let read = index(a, b);
+        let write = (c < d).then(|| index(c, d));
+        let mut level = writes.latest(read);
+        if let Some(write) = write {
+            level = level.max(reads.latest(write)).max(writes.latest(write));
+            writes.update(write, level + 1);
+        }
+        reads.update(read, level + 1);
+        out.push((i, level));
+    }
+    out
 }
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
@@ -1025,6 +1156,20 @@ mod tests {
         assert_eq!(planned(&[taken, fill(5000, 100, false)]), [(0, 0)]);
         // A copy ahead that a taken one only shares its source with.
         assert_eq!(planned(&[copy(7000, 5000, 10, false), taken]), [(1, 0)]);
+    }
+
+    #[test]
+    fn large_copy_chain_preserves_order_and_ignores_touching_ranges() {
+        let mut does = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..220 {
+            let (src, dst) = (i * 1024, (i + 1) * 1024);
+            does.push(copy(dst, src, 512, true));
+            does.push(fill(dst + 256, 128, true));
+            does.push(fill(dst + 512, 128, true));
+            expected.extend([(3 * i, i as u32), (3 * i + 1, i as u32 + 1), (3 * i + 2, 0)]);
+        }
+        assert_eq!(planned(&does), expected);
     }
 
     /// A copy at its place in a list is in the way of what reads or writes its

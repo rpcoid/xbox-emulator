@@ -2735,6 +2735,17 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if texture.is_none() && crate::resource::host_retryable(resource) {
+                // Keep this descriptor write in the queue even if the title
+                // never rewrites it. It has mapped bytes but no host allocation.
+                served = false;
+                if crate::residency::upload_refused() || required {
+                    note_texture_limit(TextureLimit::Admission);
+                    break;
+                }
+                host.texture_slot_defer_upload(index, write, frame);
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
@@ -2821,7 +2832,7 @@ impl State {
                     }
                     // A scratch range could still fit a later texture in
                     // the same pass. Retry this slot in a later frame.
-                    host.texture_slot_defer_staging(index, write, frame);
+                    host.texture_slot_defer_upload(index, write, frame);
                     continue;
                 }
             }
