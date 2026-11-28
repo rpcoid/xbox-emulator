@@ -1216,6 +1216,14 @@ impl TextureQueue {
         }
     }
 
+    /// Staging could not grow for this slot. Keep its mapped bytes and
+    /// priority, but do not spend another pass in this frame on it.
+    fn defer_staging(&mut self, index: u32, write: u64, frame: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = w.due.max(frame.saturating_add(1));
+        }
+    }
+
     /// The card has no room for the host copy slot `index` needs: it is
     /// not handed out again before frame `due`, or before the card has
     /// room again ([`TextureQueue::room`]). Nothing else of it changes: it
@@ -2056,6 +2064,12 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.later(index, write, frame, most);
+    }
+
+    /// See [`TextureQueue::defer_staging`].
+    pub(crate) fn texture_slot_defer_staging(&self, index: u32, write: u64, frame: u64) {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.defer_staging(index, write, frame);
     }
 
     /// See [`TextureQueue::hold`].
@@ -5801,6 +5815,29 @@ mod tests {
         assert_eq!(q.due(101, 1), q.due(101, 1), "repeated looks in a frame stay ordered");
         q.done(2, q.writes);
         assert_eq!(q.due(103, 1), [(1, retry)]);
+    }
+
+    #[test]
+    fn a_staging_deferral_leaves_other_slots_due_and_keeps_the_partial_upload() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let deferred = q.writes;
+        q.partly(1, deferred, 0, 4096);
+        q.written(2, 1, 0, false);
+        let ready = q.writes;
+        assert_eq!(q.due(100, 1), [(1, deferred)]);
+
+        q.defer_staging(1, deferred, 100);
+        assert_eq!(q.due(100, 1), [(2, ready)]);
+        q.done(2, ready);
+        assert_eq!(q.due(101, 1), [(1, deferred)]);
+        assert_eq!(q.mapped(1), 4096);
+        assert_eq!(q.census(101)[2], 0, "the title memory was not missing");
+        assert_eq!(q.room(100), 0, "available VRAM does not clear a staging deferral");
+
+        q.written(1, 101, 101, false);
+        q.defer_staging(1, deferred, 101);
+        assert_eq!(q.due(101, 1), [(1, q.writes)], "an older attempt cannot defer a new write");
     }
 
     /// Slots held back for lack of room on the card are not handed out

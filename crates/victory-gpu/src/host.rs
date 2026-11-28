@@ -9484,11 +9484,18 @@ impl Meter {
             let card = crate::shadow::card_stats();
             #[cfg(feature = "diagnostics")]
             let slow = crate::watch::slow_asks();
-            // Over the same frames as the counts above.
-            #[cfg(feature = "diagnostics")]
-            let drops = crate::pipeline::take_drops();
             if !five {
                 return;
+            }
+            // Keep detailed reasons for the entire five-second report.
+            #[cfg(feature = "diagnostics")]
+            let drops = crate::pipeline::take_drops();
+            let [cpu_limit, bytes_limit, vram_limit, deferred, admission] = crate::draw::take_texture_limits();
+            if cpu_limit + bytes_limit + vram_limit + deferred + admission > 0 {
+                tracing::info!(
+                    cpu_limit, bytes_limit, vram_limit, deferred, admission,
+                    "texture streaming limits since last report: CPU time, upload bytes, VRAM holds, staging deferrals, and allocation admission stops"
+                );
             }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -9587,9 +9594,9 @@ impl Meter {
                 }
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                     {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                     {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} waiting for the \
                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     skipped {dropped:.0} draws/dispatches ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                      {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
@@ -9628,8 +9635,8 @@ impl Meter {
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {
                         tracing::info!(
-                            "dropped {:.1}/frame without a host pipeline: {why}",
-                            *n as f64 / frames
+                            "draws/dispatches dropped {:.1}/frame: {why}",
+                            *n as f64 / copy_stats_frames.max(1.0)
                         );
                     }
                 }

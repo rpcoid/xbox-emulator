@@ -857,6 +857,26 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+// Count why texture passes fell short so a large queue can be diagnosed
+// without turning off the safeguards or adding per-slot logging.
+enum TextureLimit {
+    CpuTime,
+    UploadBytes,
+    VramHolds,
+    StagingDeferred,
+    Admission,
+}
+
+static TEXTURE_LIMITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn note_texture_limit(limit: TextureLimit) {
+    TEXTURE_LIMITS[limit as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn take_texture_limits() -> [u64; 5] {
+    TEXTURE_LIMITS.each_ref().map(|counter| counter.swap(0, Ordering::Relaxed))
+}
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
@@ -2528,7 +2548,9 @@ impl State {
             // Make progress even when gathering the queue took the whole
             // allowance. Every further slot is subject to the deadline.
             let time_up = (n != 0 || pass.is_none()) && began.elapsed() >= span;
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || time_up {
+            let bytes_up = SPENT.load(Ordering::Relaxed) >= bytes_at_most;
+            if bytes_up || time_up {
+                note_texture_limit(if bytes_up { TextureLimit::UploadBytes } else { TextureLimit::CpuTime });
                 served = false;
                 break;
             }
@@ -2656,9 +2678,13 @@ impl State {
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + hold_most);
                         if refused > 1024 {
+                            note_texture_limit(TextureLimit::VramHolds);
+                            served = false;
                             break;
                         }
                     } else if refused > 256 {
+                        note_texture_limit(TextureLimit::VramHolds);
+                        served = false;
                         break;
                     }
                     continue;
@@ -2675,6 +2701,7 @@ impl State {
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
+                note_texture_limit(TextureLimit::Admission);
                 served = false;
                 break;
             }
@@ -2777,13 +2804,26 @@ impl State {
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
             }
-            // A staging buffer refused or put off (`crate::residency`) leaves
-            // the slot due: marking it served would lose its only retry.
-            if ahead.is_none()
-                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
-            {
-                served = false;
-                break;
+            if ahead.is_none() {
+                let deferred = crate::residency::take_staging_deferred();
+                // An allocation failure pauses the whole pass. Do not grow
+                // staging or record new flips during the global backoff.
+                if crate::residency::upload_refused() {
+                    note_texture_limit(TextureLimit::Admission);
+                    served = false;
+                    break;
+                }
+                if deferred {
+                    note_texture_limit(TextureLimit::StagingDeferred);
+                    served = false;
+                    if required {
+                        break;
+                    }
+                    // A scratch range could still fit a later texture in
+                    // the same pass. Retry this slot in a later frame.
+                    host.texture_slot_defer_staging(index, write, frame);
+                    continue;
+                }
             }
             if let Some((since, waited, away)) = host.texture_slot_since(index) {
                 use crate::texlate::{Kind, note};
