@@ -265,6 +265,7 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut lists_blocked = false;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -274,8 +275,12 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        let idle = (lists_blocked && crate::list::thin::measuring()).then(Instant::now);
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        if let Some(idle) = idle {
+                            crate::list::thin::IDLE_US.fetch_add(idle.elapsed().as_micros() as u64, Relaxed);
+                        }
                         state = back;
                         if out.timed_out() {
                             break;
@@ -284,7 +289,7 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            lists_blocked = self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -292,9 +297,12 @@ impl<W: Work> Lane<W> {
         }
     }
 
-    /// Does what is free to run of the entries before number `limit`.
-    pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+    /// Does what is free to run before `limit`. Returns true if a queue
+    /// head still needs translation when there is no eligible work.
+    pub(super) fn look(&self, limit: u64) -> bool {
+        let mut lists_blocked = false;
+        while self.step(limit, &mut lists_blocked) {}
+        lists_blocked
     }
 
     /// The parts of `entry`, which stands for them, in place `at`.
@@ -310,7 +318,7 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    fn step(&self, limit: u64, lists_blocked: &mut bool) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -340,6 +348,7 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 if folded {
+                    *lists_blocked = true;
                     return false;
                 }
                 let state = self.lock();
@@ -449,7 +458,7 @@ enum Job {
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    Lists(usize, Recordings, Option<Instant>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -481,7 +490,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -491,9 +500,12 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, submitted) = self else {
             return vec![self];
         };
+        if let Some(submitted) = submitted {
+            crate::list::thin::measured(submitted, &recordings);
+        }
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
@@ -818,6 +830,7 @@ pub(super) fn drain() {
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
     if crate::list::thin::on() {
+        let submitted = crate::list::thin::measuring().then(Instant::now);
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
             return;
@@ -825,7 +838,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, submitted)]);
         room(before + 1);
         return;
     }
@@ -1044,6 +1057,30 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn idle_is_attributed_only_when_a_queue_head_needs_translation() {
+        struct Head { folded: bool, met: bool }
+        impl Work for Head {
+            type Ask = bool;
+            fn ask(&self) -> Option<bool> { Some(self.met) }
+            fn met(ask: &bool) -> bool { *ask }
+            fn shows(&self) -> bool { false }
+            fn runs(&self) -> bool { self.folded }
+            fn folded(&self) -> bool { self.folded }
+            fn unfold(self) -> Vec<Self> { vec![] }
+            fn go(self, _: bool) {}
+        }
+        let lane = Lane::new();
+        lane.push(1, [Head { folded: false, met: false }, Head { folded: true, met: false }]);
+        assert!(!lane.look(u64::MAX), "a list behind a fence cannot hold up its queue yet");
+        lane.push(2, [Head { folded: true, met: false }]);
+        lane.push(3, [Head { folded: false, met: true }]);
+        assert!(lane.look(u64::MAX), "after other runnable work a list holds up queue 2");
+        assert!(lane.lock().items.iter().all(|e| e.queue != 3));
+        lane.lock().items.iter_mut().find(|e| e.queue == 2).unwrap().what.met = true;
+        assert!(!lane.look(u64::MAX), "only the fence is left");
     }
 
     /// Renderer port #7: a submission is done with the mark taken when it

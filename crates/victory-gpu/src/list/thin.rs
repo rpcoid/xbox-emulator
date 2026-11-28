@@ -28,6 +28,8 @@
 //! not run any further.
 
 use super::*;
+mod timing;
+use std::time::{Duration, Instant};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -153,6 +155,10 @@ impl Front {
         if self.closed {
             return;
         }
+        if measuring() && let Some(recording) = &self.recording {
+            let mut inner = held(&recording.inner);
+            inner.times.closed = Some(Instant::now());
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
@@ -189,6 +195,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
+    times: timing::Times,
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
@@ -249,9 +256,13 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let ended = Instant::now();
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            STATS[1].fetch_add((ended - began).as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
+            if measuring() {
+                inner.times.chunk(began, ended, calls, closed);
+            }
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
@@ -348,10 +359,65 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Collect the serial baseline only when asked.
+pub(crate) fn measuring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SPLIT").is_some_and(|v| v == "measure"))
+}
+
+#[derive(Default)]
+struct Interval {
+    submissions: u64,
+    tails: Vec<Duration>,
+    calls: u64,
+    busy: Duration,
+    queued: Duration,
+    biggest: u64,
+}
+
+static INTERVAL: std::sync::LazyLock<Mutex<Interval>> = std::sync::LazyLock::new(Default::default);
+pub(crate) static IDLE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Called once when the queue can use all the lists. Each submission has
+/// its own timestamp even if the title submits a recording twice.
+pub(crate) fn measured(submitted: Instant, recordings: &[Arc<Recording>]) {
+    let lists = recordings.iter().enumerate().map(|(index, r)| {
+        let t = held(&r.inner).times;
+        tracing::trace!(index, ?submitted, close = ?t.closed, end = ?t.ended, calls = t.calls,
+            busy = ?t.total_busy, after_close_busy = ?t.busy, after_close_queued = ?t.queued(), "thin list timing");
+        t
+    });
+    let Some(s) = timing::sample(submitted, lists) else { return };
+    tracing::trace!(?submitted, tail = ?s.tail, calls = s.last.calls, busy = ?s.last.busy,
+        queued = ?s.last.queued(), biggest = s.biggest, "thin submission timing");
+    let mut i = held(&INTERVAL);
+    i.submissions += 1;
+    if !s.tail.is_zero() {
+        i.tails.push(s.tail);
+    }
+    i.calls += s.last.calls;
+    i.busy += s.last.busy;
+    i.queued += s.last.queued();
+    i.biggest += u64::from(s.biggest);
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    if measuring() {
+        let mut i = std::mem::take(&mut *held(&INTERVAL));
+        i.tails.sort_unstable();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let n = i.submissions.max(1) as f64;
+        tracing::info!(
+            "thin list timing: {:.2}/{:.2} submissions late per frame; late tail p50 {:.3} ms, p90 {:.3} ms; queue idle waiting for lists {:.3} ms/frame; last to finish per submission: {:.0} calls, {:.3} ms busy and {:.3} ms queued after close, biggest {:.0}%",
+            i.tails.len() as f64 / frames, i.submissions as f64 / frames,
+            ms(timing::percentile(&i.tails, 50)), ms(timing::percentile(&i.tails, 90)),
+            IDLE_US.swap(0, Relaxed) as f64 / 1000.0 / frames,
+            i.calls as f64 / n, ms(i.busy) / n, ms(i.queued) / n, 100.0 * i.biggest as f64 / n,
+        );
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
